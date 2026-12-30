@@ -16,10 +16,10 @@ import (
 func main() {
 	ctx := context.Background()
 
-	// Create options with permission callback
+	// Create options with permission callback. Tools listed in AllowedTools are
+	// approved without asking, so they never reach the callback.
 	opts := types.NewClaudeAgentOptions().
 		WithModel("claude-sonnet-4-5-20250929").
-		WithAllowedTools("Bash", "Read", "Write").
 		WithCanUseTool(permissionHandler)
 
 	fmt.Println("Query: 'List files in the current directory using bash'")

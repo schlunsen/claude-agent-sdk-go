@@ -2,6 +2,19 @@
 
 All notable changes to the Claude Agent SDK for Go are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Hooks, `CanUseTool` and `Agents` now work with `Query`.** They were silently ignored,
+  because `Query` never sent the `initialize` request. **Behavior change:** hooks and
+  permission callbacks already passed to `Query` start running, and can block tools.
+- `Query` and `Client.Connect` return an error at once when the CLI exits during startup.
+  `Connect` used to wait until its context ended, and `Query` closed its channel without an
+  error. The handshake is also bounded to 60 seconds (`CLAUDE_CODE_STREAM_CLOSE_TIMEOUT`, in
+  milliseconds, raises it).
+- `NewClient` no longer modifies the options passed to it, so options with `CanUseTool` can be
+  reused.
+
 ## [0.13.0] - 2026-10-09
 
 ### Changed
