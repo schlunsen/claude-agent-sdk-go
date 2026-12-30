@@ -262,7 +262,9 @@ type ClaudeAgentOptions struct {
 	// System prompt - can be string or SystemPromptPreset
 	SystemPrompt interface{} `json:"system_prompt,omitempty"`
 
-	// MCP servers - can be map[string]interface{} (config), string (path), or actual path
+	// MCP servers: a map from server name to config, or a string holding the
+	// path of an MCP config file or inline JSON. A map value is an Mcp*ServerConfig,
+	// an equivalent map, or an in-process MCPServer such as an *SDKMCPServer.
 	McpServers interface{} `json:"mcp_servers,omitempty"`
 
 	// Permission configuration
@@ -422,7 +424,11 @@ func (o *ClaudeAgentOptions) WithSystemPromptPreset(preset SystemPromptPreset) *
 	return o
 }
 
-// WithMcpServers sets the MCP servers configuration.
+// WithMcpServers sets the MCP servers: a map from server name to configuration,
+// or a string holding the path of an MCP config file or inline JSON.
+//
+// In-process servers (NewSDKMCPServer, or any MCPServer) go in the map as they
+// are. Their tools are named mcp__<server name>__<tool name>.
 func (o *ClaudeAgentOptions) WithMcpServers(servers interface{}) *ClaudeAgentOptions {
 	o.McpServers = servers
 	return o
