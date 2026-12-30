@@ -1141,25 +1141,8 @@ func TestBuildCommandArgs_Betas(t *testing.T) {
 
 		args := transport.buildCommandArgs()
 
-		// Count how many times --betas appears
-		betasCount := 0
-		for _, arg := range args {
-			if arg == "--betas" {
-				betasCount++
-			}
-		}
-
-		if betasCount != 2 {
-			t.Errorf("expected 2 --betas flags, got %d", betasCount)
-		}
-
-		// Verify both beta values are present
-		argsStr := strings.Join(args, " ")
-		if !strings.Contains(argsStr, "context-1m-2025-08-07") {
-			t.Error("context-1m-2025-08-07 beta not found in args")
-		}
-		if !strings.Contains(argsStr, "another-beta-feature") {
-			t.Error("another-beta-feature beta not found in args")
+		if got := flagValues(args, "--betas"); len(got) != 2 || got[0] != "context-1m-2025-08-07" || got[1] != "another-beta-feature" {
+			t.Errorf("--betas = %q, want one flag per beta", got)
 		}
 	})
 
@@ -1511,162 +1494,15 @@ func TestBuildCommandArgs_Agents(t *testing.T) {
 	})
 }
 
-// TestBuildCommandArgs_SubagentExecution tests subagent execution config JSON serialization
-func TestBuildCommandArgs_SubagentExecution(t *testing.T) {
-	t.Run("subagent execution with all fields", func(t *testing.T) {
-		config := types.NewSubagentExecutionConfig()
-		config.MultiInvocation = types.MultiInvocationModeParallel
-		config.MaxConcurrent = 5
-		config.ErrorHandling = types.SubagentErrorHandlingFailFast
-
-		opts := types.NewClaudeAgentOptions().
-			WithSubagentExecution(config)
-
-		transport := NewSubprocessCLITransport(
-			"claude",
-			"",
-			nil,
-			log.NewLogger(false),
-			"",
-			opts,
-		)
-
-		args := transport.buildCommandArgs()
-
-		// Verify --subagent-execution flag is present
-		subagentIdx := -1
-		for i, arg := range args {
-			if arg == "--subagent-execution" {
-				subagentIdx = i
-				break
-			}
-		}
-
-		if subagentIdx == -1 {
-			t.Fatal("--subagent-execution flag not found")
-		}
-
-		subagentJSON := args[subagentIdx+1]
-		var subagentData map[string]interface{}
-		if err := json.Unmarshal([]byte(subagentJSON), &subagentData); err != nil {
-			t.Fatalf("Failed to unmarshal subagent JSON: %v", err)
-		}
-
-		if subagentData["multi_invocation"] != "parallel" {
-			t.Errorf("Expected multi_invocation 'parallel', got %v", subagentData["multi_invocation"])
-		}
-
-		if subagentData["max_concurrent"] != float64(5) {
-			t.Errorf("Expected max_concurrent 5, got %v", subagentData["max_concurrent"])
-		}
-
-		if subagentData["error_handling"] != "fail_fast" {
-			t.Errorf("Expected error_handling 'fail_fast', got %v", subagentData["error_handling"])
-		}
-	})
-
-	t.Run("subagent execution with defaults", func(t *testing.T) {
-		config := types.NewSubagentExecutionConfig()
-
-		opts := types.NewClaudeAgentOptions().
-			WithSubagentExecution(config)
-
-		transport := NewSubprocessCLITransport(
-			"claude",
-			"",
-			nil,
-			log.NewLogger(false),
-			"",
-			opts,
-		)
-
-		args := transport.buildCommandArgs()
-
-		subagentIdx := -1
-		for i, arg := range args {
-			if arg == "--subagent-execution" {
-				subagentIdx = i
-				break
-			}
-		}
-
-		if subagentIdx == -1 {
-			t.Fatal("--subagent-execution flag not found")
-		}
-
-		subagentJSON := args[subagentIdx+1]
-		var subagentData map[string]interface{}
-		if err := json.Unmarshal([]byte(subagentJSON), &subagentData); err != nil {
-			t.Fatalf("Failed to unmarshal subagent JSON: %v", err)
-		}
-
-		// Verify defaults are serialized
-		if subagentData["multi_invocation"] != "sequential" {
-			t.Error("Default multi_invocation should be sequential")
-		}
-
-		if subagentData["max_concurrent"] != float64(3) {
-			t.Error("Default max_concurrent should be 3")
-		}
-
-		if subagentData["error_handling"] != "continue" {
-			t.Error("Default error_handling should be continue")
-		}
-	})
-
-	t.Run("no subagent execution when not specified", func(t *testing.T) {
-		opts := types.NewClaudeAgentOptions()
-
-		transport := NewSubprocessCLITransport(
-			"claude",
-			"",
-			nil,
-			log.NewLogger(false),
-			"",
-			opts,
-		)
-
-		args := transport.buildCommandArgs()
-
-		// Verify --subagent-execution flag is not present
-		for _, arg := range args {
-			if arg == "--subagent-execution" {
-				t.Fatal("--subagent-execution flag should not be present when config not set")
-			}
-		}
-	})
-}
-
-// TestBuildCommandArgs_AgentsWithSubagentExecution tests agents (via control protocol) and subagent config (via CLI)
-func TestBuildCommandArgs_AgentsWithSubagentExecution(t *testing.T) {
-	mode := types.SubagentExecutionModeParallel
-	subagentConfig := types.NewSubagentExecutionConfig()
-	subagentConfig.MaxConcurrent = 4
-
-	opts := types.NewClaudeAgentOptions().
-		WithAgent("agent1", types.AgentDefinition{
-			Description:   "Agent 1",
-			Prompt:        "Prompt 1",
-			ExecutionMode: &mode,
-		}).
-		WithSubagentExecution(subagentConfig)
-
-	transport := NewSubprocessCLITransport("claude", "", nil, log.NewLogger(false), "", opts)
-	args := transport.buildCommandArgs()
-
-	// Agents should NOT be in CLI args (sent via control protocol)
-	hasSubagentExecution := false
-	for _, arg := range args {
-		if arg == "--agents" {
-			t.Error("--agents flag should NOT be present (agents are sent via initialize control protocol)")
-		}
-		if arg == "--subagent-execution" {
-			hasSubagentExecution = true
-		}
+// The CLI has no subagent execution flag, so the option must not produce one.
+func TestBuildCommandArgs_SubagentExecutionIgnored(t *testing.T) {
+	opts := types.NewClaudeAgentOptions().WithSubagentExecution(types.NewSubagentExecutionConfig()) //nolint:staticcheck // deprecated, must be ignored
+	args, err := argsFor(t, opts)
+	if err != nil {
+		t.Fatalf("argsErr: %v", err)
 	}
-
-	if !hasSubagentExecution {
-		t.Error("--subagent-execution flag should be present")
+	if hasFlag(args, "--subagent-execution") {
+		t.Error("--subagent-execution is not a CLI flag and must not be sent")
 	}
 }
 
@@ -1694,33 +1530,34 @@ func TestBuildCommandArgs_ThinkingConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("adaptive thinking does not pass flag", func(t *testing.T) {
-		opts := types.NewClaudeAgentOptions().
-			WithThinking(types.NewThinkingAdaptive())
-
-		transport := NewSubprocessCLITransport("claude", "", nil, log.NewLogger(false), "", opts)
-		args := transport.buildCommandArgs()
-
-		for _, arg := range args {
-			if arg == "--max-thinking-tokens" || arg == "--thinking" {
-				t.Error("no thinking flag should be present for adaptive mode")
+	omitted := types.ThinkingDisplayOmitted
+	for _, tt := range []struct {
+		name        string
+		config      *types.ThinkingConfig
+		wantMode    string
+		wantDisplay string
+	}{
+		{"adaptive", types.NewThinkingAdaptive(), "adaptive", ""},
+		{"disabled", types.NewThinkingDisabled(), "disabled", ""},
+		{"adaptive with display", &types.ThinkingConfig{Type: "adaptive", Display: &omitted}, "adaptive", "omitted"},
+		{"disabled drops display", &types.ThinkingConfig{Type: "disabled", Display: &omitted}, "disabled", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			args, err := argsFor(t, types.NewClaudeAgentOptions().WithThinking(tt.config))
+			if err != nil {
+				t.Fatalf("argsErr: %v", err)
 			}
-		}
-	})
-
-	t.Run("disabled thinking does not pass flag", func(t *testing.T) {
-		opts := types.NewClaudeAgentOptions().
-			WithThinking(types.NewThinkingDisabled())
-
-		transport := NewSubprocessCLITransport("claude", "", nil, log.NewLogger(false), "", opts)
-		args := transport.buildCommandArgs()
-
-		for _, arg := range args {
-			if arg == "--max-thinking-tokens" || arg == "--thinking" {
-				t.Error("no thinking flag should be present for disabled mode")
+			if got := flagValues(args, "--thinking"); len(got) != 1 || got[0] != tt.wantMode {
+				t.Errorf("--thinking = %q, want %q", got, tt.wantMode)
 			}
-		}
-	})
+			if got := strings.Join(flagValues(args, "--thinking-display"), "|"); got != tt.wantDisplay {
+				t.Errorf("--thinking-display = %q, want %q", got, tt.wantDisplay)
+			}
+			if hasFlag(args, "--max-thinking-tokens") {
+				t.Error("--max-thinking-tokens should only be sent for enabled thinking")
+			}
+		})
+	}
 }
 
 // TestBuildCommandArgs_EffortLevel tests effort level serialization
@@ -1768,60 +1605,26 @@ func TestBuildCommandArgs_FallbackModel(t *testing.T) {
 	}
 }
 
-// TestBuildCommandArgs_OutputFormat tests output format serialization via --json-schema
+// TestBuildCommandArgs_OutputFormat tests that --json-schema gets the schema
+// itself, whether or not the caller wrapped it.
 func TestBuildCommandArgs_OutputFormat(t *testing.T) {
-	format := map[string]interface{}{
-		"type": "json_schema",
-		"schema": map[string]interface{}{
-			"type": "object",
-			"properties": map[string]interface{}{
-				"answer": map[string]interface{}{"type": "string"},
-			},
-		},
-	}
-	opts := types.NewClaudeAgentOptions().
-		WithOutputFormat(format)
-
-	transport := NewSubprocessCLITransport("claude", "", nil, log.NewLogger(false), "", opts)
-	args := transport.buildCommandArgs()
-
-	found := false
-	for i, arg := range args {
-		if arg == "--json-schema" && i+1 < len(args) {
-			found = true
-			if !containsSubstring(args[i+1], `"type":"json_schema"`) {
-				t.Errorf("--json-schema value should contain json_schema type, got %q", args[i+1])
+	schema := map[string]interface{}{"type": "object"}
+	for name, format := range map[string]map[string]interface{}{
+		"wrapped": {"type": "json_schema", "schema": schema},
+		"bare":    schema,
+	} {
+		t.Run(name, func(t *testing.T) {
+			args, err := argsFor(t, types.NewClaudeAgentOptions().WithOutputFormat(format))
+			if err != nil {
+				t.Fatalf("argsErr: %v", err)
 			}
-		}
-	}
-	if !found {
-		t.Error("--json-schema flag should be present")
-	}
-}
-
-// TestBuildCommandArgs_Sandbox tests sandbox configuration serialization
-func TestBuildCommandArgs_Sandbox(t *testing.T) {
-	image := "ubuntu:22.04"
-	opts := types.NewClaudeAgentOptions().
-		WithSandbox(&types.SandboxSettings{
-			Type:  "docker",
-			Image: &image,
+			if got := flagValues(args, "--json-schema"); len(got) != 1 || got[0] != `{"type":"object"}` {
+				t.Errorf("--json-schema = %q, want the inner schema", got)
+			}
 		})
-
-	transport := NewSubprocessCLITransport("claude", "", nil, log.NewLogger(false), "", opts)
-	args := transport.buildCommandArgs()
-
-	found := false
-	for i, arg := range args {
-		if arg == "--sandbox" && i+1 < len(args) {
-			found = true
-			if !containsSubstring(args[i+1], `"type":"docker"`) {
-				t.Errorf("--sandbox value should contain docker type, got %q", args[i+1])
-			}
-		}
 	}
-	if !found {
-		t.Error("--sandbox flag should be present")
+	if _, err := argsFor(t, types.NewClaudeAgentOptions().WithOutputFormat(map[string]interface{}{"type": "json_schema"})); err == nil {
+		t.Error("a json_schema format without a schema should be an error")
 	}
 }
 
@@ -1869,14 +1672,4 @@ func TestBuildCommandArgs_SystemPromptFile(t *testing.T) {
 			t.Error("--system-prompt should NOT be present when using file-based prompt")
 		}
 	}
-}
-
-// containsSubstring checks if s contains substr
-func containsSubstring(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
 }

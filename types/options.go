@@ -41,6 +41,8 @@ const (
 )
 
 // SubagentExecutionConfig represents global configuration for subagent execution.
+//
+// Deprecated: Claude Code has no such setting, so this has no effect.
 type SubagentExecutionConfig struct {
 	// MultiInvocation specifies how multiple subagent invocations are handled
 	MultiInvocation MultiInvocationMode `json:"multi_invocation,omitempty"`
@@ -126,35 +128,48 @@ const (
 )
 
 // SandboxNetworkConfig represents network configuration for sandbox environments.
+// A nil list is left out; an empty one is sent, and replaces the list from the
+// settings (DeniedDomains adds to it instead).
 type SandboxNetworkConfig struct {
-	AllowedDomains          []string `json:"allowedDomains,omitempty"`          // Domain names allowed for network access
-	DeniedDomains           []string `json:"deniedDomains,omitempty"`           // Domains that are always blocked
+	AllowedDomains          []string `json:"allowedDomains,omitzero"`           // Domain names allowed for network access
+	DeniedDomains           []string `json:"deniedDomains,omitzero"`            // Domains that are always blocked
 	AllowManagedDomainsOnly *bool    `json:"allowManagedDomainsOnly,omitempty"` // Only allow managed domain settings
-	AllowUnixSockets        []string `json:"allowUnixSockets,omitempty"`        // Allowed Unix socket paths
+	AllowUnixSockets        []string `json:"allowUnixSockets,omitzero"`         // Allowed Unix socket paths
 	AllowAllUnixSockets     *bool    `json:"allowAllUnixSockets,omitempty"`     // Allow all Unix socket connections
 	AllowLocalBinding       *bool    `json:"allowLocalBinding,omitempty"`       // Allow local port binding (macOS only)
-	AllowMachLookup         []string `json:"allowMachLookup,omitempty"`         // Allowed XPC/Mach service names (macOS only)
+	AllowMachLookup         []string `json:"allowMachLookup,omitzero"`          // Allowed XPC/Mach service names (macOS only)
 	HTTPProxyPort           *int     `json:"httpProxyPort,omitempty"`           // HTTP proxy port
 	SOCKSProxyPort          *int     `json:"socksProxyPort,omitempty"`          // SOCKS5 proxy port
 }
 
-// SandboxIgnoreViolations specifies sandbox violations to ignore.
-type SandboxIgnoreViolations struct {
-	Files   []string `json:"files,omitempty"`   // File paths to ignore violations for
-	Network []string `json:"network,omitempty"` // Network hosts/domains to ignore violations for
-}
+// SandboxIgnoreViolations maps a command pattern (a substring of the command,
+// or "*" for every command) to the violation texts to ignore for it.
+type SandboxIgnoreViolations map[string][]string
 
-// SandboxSettings represents Bash sandbox configuration.
+// SandboxSettings represents Bash sandbox configuration. Set Enabled to turn
+// the sandbox on.
+//
+// It is sent as the "sandbox" key of the CLI's settings. When
+// ClaudeAgentOptions.Settings has a sandbox block too, this is merged over it
+// key by key: a key set here wins, a key left unset keeps the value from the
+// settings, and DeniedDomains lists are combined. Proxy ports from the settings
+// are dropped when this sets AllowedDomains or DeniedDomains but not the port,
+// since traffic sent to that proxy would skip the lists.
 type SandboxSettings struct {
-	Type                     string                   `json:"type"`                               // Sandbox type (e.g., "docker", "local")
-	Enabled                  *bool                    `json:"enabled,omitempty"`                  // Toggle sandboxing on/off
-	Image                    *string                  `json:"image,omitempty"`                    // Container image (for docker type)
-	Volumes                  []string                 `json:"volumes,omitempty"`                  // Volume mounts
-	Env                      map[string]string        `json:"env,omitempty"`                      // Environment variables for sandbox
-	AutoAllowBashIfSandboxed *bool                    `json:"autoAllowBashIfSandboxed,omitempty"` // Auto-approve sandboxed Bash commands
-	ExcludedCommands         []string                 `json:"excludedCommands,omitempty"`         // Commands that bypass sandbox
-	Network                  *SandboxNetworkConfig    `json:"network,omitempty"`                  // Network access configuration
-	IgnoreViolations         *SandboxIgnoreViolations `json:"ignoreViolations,omitempty"`         // Violations to ignore
+	Enabled                  *bool                   `json:"enabled,omitempty"`                  // Toggle sandboxing on/off
+	AutoAllowBashIfSandboxed *bool                   `json:"autoAllowBashIfSandboxed,omitempty"` // Auto-approve sandboxed Bash commands
+	ExcludedCommands         []string                `json:"excludedCommands,omitzero"`          // Commands that bypass sandbox
+	Network                  *SandboxNetworkConfig   `json:"network,omitempty"`                  // Network access configuration
+	IgnoreViolations         SandboxIgnoreViolations `json:"ignoreViolations,omitempty"`         // Violations to ignore
+
+	// Deprecated: Claude Code has no sandbox types. It is not sent.
+	Type string `json:"-"`
+	// Deprecated: Claude Code has no container sandbox. It is not sent.
+	Image *string `json:"-"`
+	// Deprecated: Claude Code has no container sandbox. It is not sent.
+	Volumes []string `json:"-"`
+	// Deprecated: Claude Code has no container sandbox. It is not sent.
+	Env map[string]string `json:"-"`
 }
 
 // AgentDefinition represents a custom agent definition.
@@ -305,7 +320,9 @@ type ClaudeAgentOptions struct {
 	CWD     *string `json:"cwd,omitempty"`
 	CLIPath *string `json:"cli_path,omitempty"`
 
-	// Settings
+	// Settings: a file path (relative to CWD) or inline JSON. SettingSources
+	// picks the filesystem settings to load: nil loads the CLI's default, an
+	// empty list loads none.
 	Settings       *string         `json:"settings,omitempty"`
 	SettingSources []SettingSource `json:"setting_sources,omitempty"`
 	AddDirs        []string        `json:"add_dirs,omitempty"`
@@ -327,6 +344,8 @@ type ClaudeAgentOptions struct {
 	Agents map[string]AgentDefinition `json:"agents,omitempty"`
 
 	// Subagent execution configuration
+	//
+	// Deprecated: Claude Code has no such setting. It is ignored with a warning.
 	SubagentExecution *SubagentExecutionConfig `json:"subagent_execution,omitempty"`
 
 	// Plugin configurations for custom plugins
@@ -338,7 +357,9 @@ type ClaudeAgentOptions struct {
 	// Task budget configuration for token-aware execution
 	TaskBudget *TaskBudget `json:"task_budget,omitempty"`
 
-	// Skills to enable for the main session ("all" or specific skill names)
+	// Skills to enable for the main session: "all", or a []string of exact skill
+	// names (an empty list hides every skill). This also allows the Skill tool for
+	// them and, when SettingSources is nil, loads the user and project settings.
 	Skills interface{} `json:"skills,omitempty"` // Can be []string or "all"
 
 	// VerbatimPrompts delivers user messages to the CLI exactly as written:
@@ -353,7 +374,8 @@ type ClaudeAgentOptions struct {
 	// Strict MCP config - when true, ignores CLI's default MCP configuration
 	StrictMcpConfig bool `json:"strict_mcp_config,omitempty"`
 
-	// Structured output format (JSON schema for constraining output)
+	// Structured output format: {"type": "json_schema", "schema": {...}}, or the
+	// JSON schema itself
 	OutputFormat map[string]interface{} `json:"output_format,omitempty"`
 
 	// File checkpointing - track file changes for rewind capability
@@ -547,8 +569,12 @@ func (o *ClaudeAgentOptions) WithSettings(settings string) *ClaudeAgentOptions {
 	return o
 }
 
-// WithSettingSources sets the setting sources to load.
+// WithSettingSources sets the setting sources to load. Called with none, it
+// turns filesystem settings off.
 func (o *ClaudeAgentOptions) WithSettingSources(sources ...SettingSource) *ClaudeAgentOptions {
+	if sources == nil {
+		sources = []SettingSource{} // nil means the CLI's default
+	}
 	o.SettingSources = sources
 	return o
 }
@@ -623,7 +649,8 @@ func (o *ClaudeAgentOptions) WithAgent(name string, agent AgentDefinition) *Clau
 }
 
 // WithSubagentExecution sets the subagent execution configuration.
-// This controls how multiple subagents execute concurrently.
+//
+// Deprecated: Claude Code has no such setting. It is ignored with a warning.
 func (o *ClaudeAgentOptions) WithSubagentExecution(config *SubagentExecutionConfig) *ClaudeAgentOptions {
 	o.SubagentExecution = config
 	return o

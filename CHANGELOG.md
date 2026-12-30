@@ -14,11 +14,22 @@ All notable changes to the Claude Agent SDK for Go are documented in this file.
   in place of `PermissionDecision` and `PermissionDecisionReason`.
 - An error from an in-process MCP tool handler reaches Claude as an error result it can react to,
   instead of a protocol error.
+- **Breaking:** `SandboxIgnoreViolations` is a map from command pattern to violation texts, as the
+  CLI expects, and `SandboxSettings.IgnoreViolations` is no longer a pointer.
+- `Connect` and `Query` return an error, instead of starting without what was asked for, when
+  settings used with a sandbox cannot be loaded, a skill name is invalid, a `json_schema` output
+  format has no schema, `SystemPrompt` has an unsupported type, or a sandbox sets only the
+  unsupported container fields.
+- `Skills` allows the `Skill` tool and, when `SettingSources` is nil, loads user and project
+  settings.
+- `WithSettingSources()` without arguments turns filesystem settings off.
 
 ### Deprecated
 - `AgentDefinition.ExecutionMode` and `Timeout`: Claude Code has no such settings, and they are
   no longer sent.
 - The three `McpServerConnectionStatus` values the CLI never sends.
+- `WithSubagentExecution`, `TaskBudget.MaxCostUSD`, and `SandboxSettings.Type`, `Image`, `Volumes`
+  and `Env`: Claude Code has no such settings. They are ignored with a warning.
 
 ### Fixed
 - **Hooks, `CanUseTool` and `Agents` now work with `Query`.** They were silently ignored,
@@ -45,6 +56,13 @@ All notable changes to the Claude Agent SDK for Go are documented in this file.
   registered with the CLI.
 - `WithMcpServers` maps and file paths produce a `--mcp-config` value the CLI accepts.
 - `McpStatusResponse.Servers` is filled in; it was always empty.
+- `Sandbox`, `Skills` and `SubagentExecution` no longer make the CLI exit with an unknown option.
+  The sandbox is sent in `--settings`, merged over the sandbox block of `Settings`; if `Settings`
+  is a file, sandboxed commands cannot write to it, and editing it needs approval.
+- `OutputFormat` with `type: json_schema` sends the schema, not the wrapper the CLI rejects.
+- `ExtraArgs`, `TaskBudget`, adaptive and disabled `Thinking`, `Thinking.Display` and an empty
+  `SettingSources` list reach the CLI; they were dropped.
+- `MaxBudgetUSD` is no longer rounded to cents, which turned small budgets into `0.00`.
 
 ### Added
 - `types.ErrorMessage`: the last message on a `Query` channel when the CLI failed.

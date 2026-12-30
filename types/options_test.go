@@ -526,9 +526,9 @@ func TestNewOptionsFields(t *testing.T) {
 	})
 
 	t.Run("WithSandbox", func(t *testing.T) {
-		opts := NewClaudeAgentOptions().WithSandbox(&SandboxSettings{Type: "docker"})
-		if opts.Sandbox == nil || opts.Sandbox.Type != "docker" {
-			t.Error("Sandbox should be docker")
+		opts := NewClaudeAgentOptions().WithSandbox(&SandboxSettings{ExcludedCommands: []string{"git"}})
+		if opts.Sandbox == nil || len(opts.Sandbox.ExcludedCommands) != 1 {
+			t.Error("Sandbox should be set")
 		}
 	})
 
