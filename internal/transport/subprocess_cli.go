@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/schlunsen/claude-agent-sdk-go/internal/log"
 	"github.com/schlunsen/claude-agent-sdk-go/types"
@@ -55,7 +56,26 @@ type SubprocessCLITransport struct {
 	mu    sync.Mutex
 	err   error
 	ready bool
+
+	// Process exit. waitOnce guards cmd.Wait, which may be called only once;
+	// exited is closed after it returns and waitErr is set.
+	waitOnce sync.Once
+	exited   chan struct{}
+	waitErr  error
+	// exitErr is why the message stream ended, if the CLI failed on its own.
+	exitErr error
+	// stderrDone is closed once stderr has been read to its end.
+	stderrDone chan struct{}
+	stderrTail []string
 }
+
+const (
+	// stderrTailLines is how much stderr a ProcessError quotes.
+	stderrTailLines = 10
+	// stderrGrace is how long to wait for the rest of stderr after stdout
+	// ended. A process the CLI left behind can hold stderr open.
+	stderrGrace = time.Second
+)
 
 // NewSubprocessCLITransport creates a new transport instance.
 // The cliPath should point to the claude binary.
@@ -184,6 +204,9 @@ func (t *SubprocessCLITransport) Connect(ctx context.Context) error {
 	// Create JSON line writer for stdin
 	t.writer = NewJSONLineWriter(t.stdin)
 
+	t.exited = make(chan struct{})
+	t.stderrDone = make(chan struct{})
+
 	// Launch message reader loop in goroutine
 	go t.messageReaderLoop(t.ctx)
 
@@ -231,7 +254,7 @@ func (t *SubprocessCLITransport) messageReaderLoop(ctx context.Context) {
 		if err != nil {
 			if err == io.EOF {
 				t.logger.Debug("Message reader loop stopped: EOF from CLI")
-				// Normal end of stream
+				t.recordExit(ctx)
 				return
 			}
 
@@ -245,13 +268,20 @@ func (t *SubprocessCLITransport) messageReaderLoop(ctx context.Context) {
 				continue
 			}
 
+			if ctx.Err() != nil {
+				return // Close shut the pipe
+			}
 			t.logger.Error("Failed to read from CLI stdout: %v", err)
 			// Store error and return
-			t.OnError(types.NewJSONDecodeErrorWithCause(
+			readErr := types.NewJSONDecodeErrorWithCause(
 				"failed to read JSON line from subprocess",
 				string(line),
 				err,
-			))
+			)
+			t.OnError(readErr)
+			t.mu.Lock()
+			t.exitErr = readErr
+			t.mu.Unlock()
 			return
 		}
 
@@ -279,6 +309,65 @@ func (t *SubprocessCLITransport) messageReaderLoop(ctx context.Context) {
 			// Message sent successfully
 		}
 	}
+}
+
+// startWait reaps the process in the background, once. Wait closes the output
+// pipes, so call it only when they have been read or are being abandoned.
+func (t *SubprocessCLITransport) startWait() {
+	t.waitOnce.Do(func() {
+		go func() {
+			t.waitErr = t.cmd.Wait()
+			close(t.exited)
+		}()
+	})
+}
+
+// recordExit waits for the CLI to exit after its stdout ended and stores the
+// error if it failed by itself. The message channel closes only afterwards, so
+// whoever sees it close can read ExitError.
+func (t *SubprocessCLITransport) recordExit(ctx context.Context) {
+	if t.exited == nil {
+		return // no process behind this stream
+	}
+	select {
+	case <-t.stderrDone:
+	case <-time.After(stderrGrace):
+	case <-ctx.Done():
+		return
+	}
+	t.startWait()
+	select {
+	case <-t.exited:
+	case <-ctx.Done():
+		return
+	}
+	if t.waitErr == nil || ctx.Err() != nil {
+		return // a clean exit, or one Close or the caller caused
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if types.IsSessionNotFoundError(t.err) {
+		t.exitErr = t.err
+		return
+	}
+	failure := types.NewProcessErrorWithCause("the Claude Code CLI failed", t.waitErr)
+	var exit *exec.ExitError
+	if errors.As(t.waitErr, &exit) && exit.ExitCode() > 0 {
+		failure = types.NewProcessErrorWithCode("the Claude Code CLI failed", exit.ExitCode())
+	}
+	if failure.Stderr = strings.Join(t.stderrTail, "\n"); failure.Stderr != "" {
+		failure.Message += ": " + failure.Stderr
+	}
+	t.exitErr = failure
+}
+
+// ExitError returns why the CLI failed, once the message channel has closed.
+// It is nil after a clean exit, or one that Close or the caller's context caused.
+func (t *SubprocessCLITransport) ExitError() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.exitErr
 }
 
 // Write sends a JSON message to the subprocess stdin.
@@ -680,10 +769,10 @@ func (t *SubprocessCLITransport) Close(ctx context.Context) error {
 	}
 
 	// Wait for process to exit (with context timeout)
-	done := make(chan error, 1)
-	go func() {
-		done <- t.cmd.Wait()
-	}()
+	if t.exited == nil {
+		return nil // the process never started
+	}
+	t.startWait()
 
 	select {
 	case <-ctx.Done():
@@ -691,12 +780,12 @@ func (t *SubprocessCLITransport) Close(ctx context.Context) error {
 		if t.cmd.Process != nil {
 			_ = t.cmd.Process.Kill()
 		}
-		<-done //nolint:errcheck // the kill is reported instead
+		<-t.exited
 		return types.NewProcessError("subprocess did not exit gracefully, killed")
 
-	case err := <-done:
+	case <-t.exited:
 		// Process exited
-		if err != nil {
+		if err := t.waitErr; err != nil {
 			if t.ctx != nil && t.ctx.Err() != nil && isShutdownByCancel(err) {
 				t.logger.Debug("CLI subprocess stopped by close: %v", err)
 				return nil
@@ -760,6 +849,9 @@ func (t *SubprocessCLITransport) GetError() error {
 // This is a helper function for monitoring subprocess errors.
 // It also parses known error patterns and stores them as typed errors.
 func (t *SubprocessCLITransport) readStderr(ctx context.Context) {
+	if t.stderrDone != nil {
+		defer close(t.stderrDone)
+	}
 	if t.stderr == nil {
 		return
 	}
@@ -832,6 +924,14 @@ func (t *SubprocessCLITransport) readStderr(ctx context.Context) {
 		if len(line) > 0 {
 			stderrText := string(line)
 
+			// Keep the end of stderr to explain a failed exit
+			t.mu.Lock()
+			t.stderrTail = append(t.stderrTail, truncateLine(stderrText))
+			if extra := len(t.stderrTail) - stderrTailLines; extra > 0 {
+				t.stderrTail = t.stderrTail[extra:]
+			}
+			t.mu.Unlock()
+
 			// Write to log file if enabled and file is open
 			if logFile != nil {
 				_, _ = fmt.Fprintf(logFile, "[Claude CLI stderr]: %s\n", stderrText)
@@ -847,6 +947,15 @@ func (t *SubprocessCLITransport) readStderr(ctx context.Context) {
 			t.parseStderrError(stderrText)
 		}
 	}
+}
+
+// truncateLine bounds one quoted stderr line.
+func truncateLine(line string) string {
+	const limit = 500
+	if len(line) <= limit {
+		return line
+	}
+	return strings.ToValidUTF8(line[:limit], "") + "..."
 }
 
 // parseStderrError parses stderr text for known error patterns and stores typed errors.

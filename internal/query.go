@@ -56,6 +56,12 @@ type Query struct {
 	initializeResult map[string]interface{}
 	isStreamingMode  bool
 
+	// lastErrorResult is an error result with nothing after it: the CLI then
+	// exits non-zero on purpose. Only messageLoop uses it.
+	lastErrorResult *types.ResultMessage
+	// err is why the CLI's stream ended early; guarded by mu.
+	err error
+
 	// run tracks when the CLI is done with the run, so stdin can be closed.
 	run *runTracker
 }
@@ -348,6 +354,7 @@ func (q *Query) messageLoop() {
 			if !ok {
 				q.logger.Debug("Message loop stopped: transport channel closed")
 				// Channel closed - transport has stopped
+				q.recordStreamEnd()
 				return
 			}
 
@@ -359,6 +366,51 @@ func (q *Query) messageLoop() {
 				continue
 			}
 		}
+	}
+}
+
+// recordStreamEnd stores the error behind a CLI that failed. An exit right
+// after an error result becomes a ResultError, which says what went wrong.
+func (q *Query) recordStreamEnd() {
+	source, ok := q.transport.(interface{ ExitError() error })
+	if !ok {
+		return
+	}
+	err := source.ExitError()
+	if err == nil {
+		return
+	}
+	if q.lastErrorResult != nil && types.IsProcessError(err) {
+		err = &types.ResultError{Result: q.lastErrorResult, Cause: err}
+	}
+	q.mu.Lock()
+	q.err = err
+	q.mu.Unlock()
+}
+
+// Err returns why the CLI failed, once the messages channel has closed. It is
+// nil after a clean end, or one the caller caused.
+func (q *Query) Err() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.err
+}
+
+// trackErrorResult remembers an error result until the conversation moves on;
+// a failure after that is a new one.
+func (q *Query) trackErrorResult(msg types.Message) {
+	switch m := msg.(type) {
+	case *types.ResultMessage:
+		q.lastErrorResult = nil
+		if m.IsError {
+			q.lastErrorResult = m
+		}
+	case *types.SystemMessage:
+		if m.Subtype != "session_state_changed" {
+			q.lastErrorResult = nil
+		}
+	default:
+		q.lastErrorResult = nil
 	}
 }
 
@@ -387,6 +439,7 @@ func (q *Query) routeMessage(msg types.Message) error {
 	}
 
 	// Regular message - track the run, then send to consumer
+	q.trackErrorResult(msg)
 	if q.run.observe(msg) {
 		return nil
 	}
@@ -728,6 +781,16 @@ func (q *Query) sendControlRequest(ctx context.Context, request map[string]inter
 		q.mu.Lock()
 		delete(q.requestMap, requestID)
 		q.mu.Unlock()
+		// The write usually fails because the CLI just exited, and why it
+		// exited says more than a broken pipe.
+		select {
+		case <-q.readLoopDone:
+			if cause := q.Err(); cause != nil {
+				err = cause
+			}
+		case <-time.After(2 * time.Second):
+		case <-ctx.Done():
+		}
 		return nil, types.NewControlProtocolErrorWithCause("failed to send control request", err)
 	}
 
@@ -749,7 +812,7 @@ func (q *Query) sendControlRequest(ctx context.Context, request map[string]inter
 		q.mu.Lock()
 		delete(q.requestMap, requestID)
 		q.mu.Unlock()
-		if err := q.transport.GetError(); err != nil {
+		if err := q.Err(); err != nil {
 			return nil, err
 		}
 		return nil, types.NewCLIConnectionError("the CLI stopped before answering the control request")

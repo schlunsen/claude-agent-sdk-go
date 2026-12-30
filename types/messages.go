@@ -3,6 +3,7 @@ package types
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // SystemMessageSubtype constants for common system message subtypes
@@ -755,7 +756,68 @@ type ResultMessage struct {
 	ModelUsage        map[string]interface{} `json:"model_usage,omitempty"`
 	PermissionDenials []interface{}          `json:"permission_denials,omitempty"`
 	UUID              *string                `json:"uuid,omitempty"`
+
+	// Errors lists what went wrong when IsError is set. It may be empty.
+	Errors ResultErrors `json:"errors,omitempty"`
+	// TerminalReason says why the run ended, e.g. "completed", "max_turns",
+	// "api_error" or, after an interrupt, "aborted_streaming".
+	TerminalReason *string `json:"terminal_reason,omitempty"`
+	// APIErrorStatus is the HTTP status of the failing API call, if any.
+	APIErrorStatus *int `json:"api_error_status,omitempty"`
 }
+
+// ResultErrors is the list of error texts on a ResultMessage.
+type ResultErrors []string
+
+// UnmarshalJSON accepts a list or a bare string and skips entries that are
+// blank or not text, so an odd value never loses the whole result.
+func (e *ResultErrors) UnmarshalJSON(data []byte) error {
+	*e = nil
+	var raw interface{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	items, ok := raw.([]interface{})
+	if !ok {
+		items = []interface{}{raw}
+	}
+	for _, item := range items {
+		if text, ok := item.(string); ok && strings.TrimSpace(text) != "" {
+			*e = append(*e, strings.TrimSpace(text))
+		}
+	}
+	return nil
+}
+
+// ErrorMessage is the last message on a Query channel when the CLI failed. The
+// CLI never sends it. Err is a *ResultError when the CLI reported why the run
+// failed, and usually a *ProcessError otherwise. Client reports the same error
+// from Client.Err instead.
+type ErrorMessage struct {
+	Type string `json:"type"` // "error"
+	Err  error  `json:"-"`
+}
+
+// GetMessageType returns the type of the message.
+func (m *ErrorMessage) GetMessageType() string {
+	return m.Type
+}
+
+// ShouldDisplayToUser returns true: the run failed.
+func (m *ErrorMessage) ShouldDisplayToUser() bool {
+	return true
+}
+
+// MarshalJSON writes the error as text, which encoding/json cannot do itself.
+func (m *ErrorMessage) MarshalJSON() ([]byte, error) {
+	text := ""
+	if m.Err != nil {
+		text = m.Err.Error()
+	}
+	return json.Marshal(map[string]string{"type": m.Type, "error": text})
+}
+
+func (m *ErrorMessage) isMessage() {}
 
 // GetMessageType returns the type of the message.
 func (m *ResultMessage) GetMessageType() string {
