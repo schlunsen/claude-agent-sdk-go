@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -52,8 +54,8 @@ type Query struct {
 	stopChan         chan struct{}
 	readLoopDone     chan struct{}
 	started          bool
-	initialized      bool
-	initializeResult map[string]interface{}
+	initialized      bool                   // guarded by mu
+	initializeResult map[string]interface{} // guarded by mu
 	isStreamingMode  bool
 
 	// lastErrorResult is an error result with nothing after it: the CLI then
@@ -151,8 +153,11 @@ func (q *Query) Initialize(ctx context.Context) (map[string]interface{}, error) 
 		return nil, nil
 	}
 
-	if q.initialized {
-		return q.initializeResult, nil
+	q.mu.Lock()
+	initialized, previous := q.initialized, q.initializeResult
+	q.mu.Unlock()
+	if initialized {
+		return previous, nil
 	}
 
 	q.logger.Debug("Initializing control protocol...")
@@ -222,14 +227,8 @@ func (q *Query) Initialize(ctx context.Context) (map[string]interface{}, error) 
 			if len(agent.McpServers) > 0 {
 				agentDef["mcpServers"] = agent.McpServers
 			}
-			if agent.ExecutionMode != nil {
-				agentDef["execution_mode"] = string(*agent.ExecutionMode)
-			}
-			if agent.Timeout != nil {
-				agentDef["timeout"] = *agent.Timeout
-			}
 			if agent.MaxTurns != nil {
-				agentDef["max_turns"] = *agent.MaxTurns
+				agentDef["maxTurns"] = *agent.MaxTurns
 			}
 			if agent.InitialPrompt != nil {
 				agentDef["initialPrompt"] = *agent.InitialPrompt
@@ -268,8 +267,10 @@ func (q *Query) Initialize(ctx context.Context) (map[string]interface{}, error) 
 		return nil, types.NewControlProtocolErrorWithCause("initialization failed", err)
 	}
 
+	q.mu.Lock()
 	q.initialized = true
 	q.initializeResult = result
+	q.mu.Unlock()
 	q.logger.Debug("Control protocol initialized successfully")
 	return result, nil
 }
@@ -609,6 +610,18 @@ func (q *Query) handlePermissionRequest(requestData map[string]interface{}) (map
 	// Convert result to response format
 	response := make(map[string]interface{})
 
+	// Accept results by value or by pointer
+	switch r := result.(type) {
+	case *types.PermissionResultAllow:
+		if r != nil {
+			result = *r
+		}
+	case *types.PermissionResultDeny:
+		if r != nil {
+			result = *r
+		}
+	}
+
 	switch r := result.(type) {
 	case types.PermissionResultAllow:
 		response["behavior"] = "allow"
@@ -621,31 +634,15 @@ func (q *Query) handlePermissionRequest(requestData map[string]interface{}) (map
 			response["updatedPermissions"] = r.UpdatedPermissions
 		}
 
-	case *types.PermissionResultAllow:
-		response["behavior"] = "allow"
-		if r.UpdatedInput != nil {
-			response["updatedInput"] = *r.UpdatedInput
-		} else {
-			response["updatedInput"] = input
-		}
-		if len(r.UpdatedPermissions) > 0 {
-			response["updatedPermissions"] = r.UpdatedPermissions
-		}
-
 	case types.PermissionResultDeny:
 		response["behavior"] = "deny"
-		if r.Message != "" {
-			response["message"] = r.Message
+		// The CLI can put this message in an error tool result, and the API
+		// refuses one with empty content.
+		message := r.Message
+		if strings.TrimSpace(message) == "" {
+			message = fmt.Sprintf("Permission to use %s has been denied.", toolName)
 		}
-		if r.Interrupt {
-			response["interrupt"] = r.Interrupt
-		}
-
-	case *types.PermissionResultDeny:
-		response["behavior"] = "deny"
-		if r.Message != "" {
-			response["message"] = r.Message
-		}
+		response["message"] = message
 		if r.Interrupt {
 			response["interrupt"] = r.Interrupt
 		}
@@ -661,7 +658,10 @@ func (q *Query) handlePermissionRequest(requestData map[string]interface{}) (map
 func (q *Query) handleHookCallback(requestData map[string]interface{}) (map[string]interface{}, error) {
 	callbackID, _ := requestData["callback_id"].(string)
 	input := requestData["input"]
-	toolUseID, _ := requestData["tool_use_id"].(*string)
+	var toolUseID *string
+	if id, ok := requestData["tool_use_id"].(string); ok {
+		toolUseID = &id
+	}
 
 	if callbackID == "" {
 		return nil, types.NewControlProtocolError("missing callback_id in hook callback request")
@@ -685,14 +685,49 @@ func (q *Query) handleHookCallback(requestData map[string]interface{}) (map[stri
 		return nil, err
 	}
 
-	// Convert hook output to response
-	// The callback should return a map[string]interface{} representing the hook output
-	response, ok := hookOutput.(map[string]interface{})
-	if !ok {
-		return nil, types.NewControlProtocolError("hook callback must return map[string]interface{}")
+	return hookOutputToWire(hookOutput)
+}
+
+// hookOutputToWire converts what a hook callback returned to the JSON object
+// the CLI expects. Callbacks may return a map, a SyncHookJSONOutput or an
+// AsyncHookJSONOutput, the latter two by value or pointer.
+//
+// nil is an error, as None is in the Python SDK: the CLI counts it as a failed
+// hook that made no decision, so a forgotten return is not mistaken for a
+// verdict. A callback with no opinion returns an empty map.
+func hookOutputToWire(output interface{}) (map[string]interface{}, error) {
+	switch o := output.(type) {
+	case map[string]interface{}:
+		if o == nil {
+			return map[string]interface{}{}, nil
+		}
+		return o, nil
+	case *types.SyncHookJSONOutput:
+		if o == nil {
+			output = nil
+		}
+	case *types.AsyncHookJSONOutput:
+		if o == nil {
+			output = nil
+		}
+	case types.SyncHookJSONOutput, types.AsyncHookJSONOutput, nil:
+	default:
+		return nil, types.NewControlProtocolError(fmt.Sprintf(
+			"hook callback returned %T: want map[string]interface{}, SyncHookJSONOutput or AsyncHookJSONOutput", output))
+	}
+	if output == nil {
+		return nil, types.NewControlProtocolError("hook callback returned nil: return an empty map to make no decision")
 	}
 
-	return response, nil
+	data, err := json.Marshal(output)
+	if err != nil {
+		return nil, types.NewControlProtocolErrorWithCause("failed to marshal hook output", err)
+	}
+	var wire map[string]interface{}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return nil, types.NewControlProtocolErrorWithCause("failed to convert hook output", err)
+	}
+	return wire, nil
 }
 
 // handleMCPMessage handles an MCP message request.
@@ -961,12 +996,16 @@ func (q *Query) GetMcpStatus(ctx context.Context) (map[string]interface{}, error
 	return q.sendControlRequest(ctx, request)
 }
 
-// GetServerInfo retrieves server initialization info.
-func (q *Query) GetServerInfo(ctx context.Context) (map[string]interface{}, error) {
-	request := map[string]interface{}{
-		"subtype": "get_server_info",
+// GetServerInfo returns the server information the CLI sent in its initialize
+// response, such as the available commands and output styles. It makes no
+// request; ctx is unused.
+func (q *Query) GetServerInfo(_ context.Context) (map[string]interface{}, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.initialized {
+		return nil, types.NewControlProtocolError("server info is not available: control protocol not initialized")
 	}
-	return q.sendControlRequest(ctx, request)
+	return maps.Clone(q.initializeResult), nil
 }
 
 // GetContextUsage queries the current context window usage by category.

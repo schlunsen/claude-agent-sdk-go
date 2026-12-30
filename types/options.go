@@ -166,8 +166,8 @@ type AgentDefinition struct {
 	Model          *string                `json:"model,omitempty"`          // "sonnet", "opus", "haiku", "inherit"
 	Memory         *string                `json:"memory,omitempty"`         // "user", "project", "local"
 	McpServers     []interface{}          `json:"mcpServers,omitempty"`     // List of MCP server names (string) or configs (map)
-	ExecutionMode  *SubagentExecutionMode `json:"execution_mode,omitempty"` // How this agent executes relative to others
-	Timeout        *float64               `json:"timeout,omitempty"`        // Maximum seconds to wait for agent response
+	ExecutionMode  *SubagentExecutionMode `json:"execution_mode,omitempty"` // Deprecated: not supported by Claude Code; no longer sent
+	Timeout        *float64               `json:"timeout,omitempty"`        // Deprecated: not supported by Claude Code; no longer sent
 	MaxTurns       *int                   `json:"max_turns,omitempty"`      // Maximum conversation turns for this agent
 	InitialPrompt  *string                `json:"initialPrompt,omitempty"`  // Initial prompt sent when agent starts
 	Background     *bool                  `json:"background,omitempty"`     // Whether agent runs in background
