@@ -67,6 +67,8 @@ func main() {
 		WithMcpServers(map[string]interface{}{
 			"calculator": calculator,
 		}).
+		// Let Claude call the tools without asking for permission
+		WithAllowedTools("mcp__calculator__add", "mcp__calculator__multiply").
 		WithSystemPrompt(`You are a helpful calculator assistant. You have access to a calculator tool with two operations:
 - add(a, b): adds two numbers
 - multiply(a, b): multiplies two numbers

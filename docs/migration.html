@@ -259,7 +259,7 @@ calculator, _ := types.<span class="fn">NewSDKMCPServer</span>(<span class="str"
 )
 
 options := types.<span class="fn">NewClaudeAgentOptions</span>().
-    <span class="fn">WithMCPServer</span>(<span class="str">"calculator"</span>, calculator)</code></pre>
+    <span class="fn">WithMcpServers</span>(<span class="kw">map</span>[<span class="kw">string</span>]<span class="kw">any</span>{<span class="str">"calculator"</span>: calculator})</code></pre>
                 </div>
 
                 <hr>
