@@ -160,7 +160,7 @@ type SandboxSettings struct {
 	AutoAllowBashIfSandboxed *bool                   `json:"autoAllowBashIfSandboxed,omitempty"` // Auto-approve sandboxed Bash commands
 	ExcludedCommands         []string                `json:"excludedCommands,omitzero"`          // Commands that bypass sandbox
 	Network                  *SandboxNetworkConfig   `json:"network,omitempty"`                  // Network access configuration
-	IgnoreViolations         SandboxIgnoreViolations `json:"ignoreViolations,omitempty"`         // Violations to ignore
+	IgnoreViolations         SandboxIgnoreViolations `json:"ignoreViolations,omitzero"`          // Violations to ignore
 
 	// Deprecated: Claude Code has no sandbox types. It is not sent.
 	Type string `json:"-"`
@@ -359,7 +359,9 @@ type ClaudeAgentOptions struct {
 
 	// Skills to enable for the main session: "all", or a []string of exact skill
 	// names (an empty list hides every skill). This also allows the Skill tool for
-	// them and, when SettingSources is nil, loads the user and project settings.
+	// them and, when SettingSources is nil, loads only the user and project
+	// settings: .claude/settings.local.json, which the CLI loads by default, is
+	// left out. Set SettingSources to include it.
 	Skills interface{} `json:"skills,omitempty"` // Can be []string or "all"
 
 	// VerbatimPrompts delivers user messages to the CLI exactly as written:

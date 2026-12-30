@@ -460,7 +460,7 @@ func (m *AssistantMessage) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		var nested struct {
-			Content    []json.RawMessage      `json:"content"`
+			Content    json.RawMessage        `json:"content"`
 			Model      *string                `json:"model"`
 			ID         *string                `json:"id"`
 			StopReason *string                `json:"stop_reason"`
@@ -469,7 +469,12 @@ func (m *AssistantMessage) UnmarshalJSON(data []byte) error {
 		if err := decodeLenient(aux.Message, &nested); err != nil {
 			return err
 		}
-		contentBlocks = nested.Content
+		// Content of the wrong type is fatal too: it is the message.
+		if isJSONValue(nested.Content) {
+			if err := json.Unmarshal(nested.Content, &contentBlocks); err != nil {
+				return err
+			}
+		}
 		if nested.Model != nil {
 			m.Model = *nested.Model
 		}

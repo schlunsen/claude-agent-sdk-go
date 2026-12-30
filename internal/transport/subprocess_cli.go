@@ -123,7 +123,7 @@ func (t *SubprocessCLITransport) Connect(ctx context.Context) error {
 	t.ctx, t.cancel = context.WithCancel(ctx)
 
 	// Log the full command for debugging
-	t.logger.Debug("Claude CLI command: %s %v", t.cliPath, args)
+	t.logger.Debug("Claude CLI command: %s %v", t.cliPath, redactArgs(args))
 
 	// Create command with arguments
 	t.cmd = exec.CommandContext(t.ctx, t.cliPath, args...) // #nosec G204 -- cliPath is validated via findCLI()
@@ -480,7 +480,7 @@ func (t *SubprocessCLITransport) buildCommandArgs() []string {
 	// Add system prompt - always pass the flag to match Python SDK behavior
 	// When nil, pass empty string to prevent unintended Claude Code defaults
 	if t.options != nil {
-		switch prompt := t.options.SystemPrompt.(type) {
+		switch prompt := NormalizeSystemPrompt(t.options.SystemPrompt).(type) {
 		case nil:
 			// Default to empty system prompt when not specified
 			args = append(args, "--system-prompt", "")
@@ -519,7 +519,8 @@ func (t *SubprocessCLITransport) buildCommandArgs() []string {
 
 	// Add --resume flag if resuming a conversation
 	if t.resumeSessionID != "" {
-		args = append(args, "--resume", t.resumeSessionID)
+		// Attached, so an ID from untrusted input cannot be read as an option
+		args = append(args, "--resume="+t.resumeSessionID)
 		t.logger.Debug("Resuming Claude CLI conversation with session ID: %s", t.resumeSessionID)
 	}
 
@@ -689,10 +690,10 @@ func (t *SubprocessCLITransport) buildCommandArgs() []string {
 	if t.options != nil {
 		mcpArgs, err := mcpConfigArgs(t.options.McpServers)
 		if err != nil {
-			t.logger.Warning("Failed to marshal MCP servers config to JSON: %v", err)
+			t.failArgs(types.NewCLIConnectionErrorWithCause("failed to encode McpServers", err))
 		} else if len(mcpArgs) > 0 {
 			args = append(args, mcpArgs...)
-			t.logger.Debug("Setting MCP config: %v", mcpArgs)
+			t.logger.Debug("Setting MCP config")
 		}
 	}
 
