@@ -70,8 +70,7 @@ type SystemPromptPreset struct {
 	Append *string `json:"append,omitempty"`
 	// ExcludeDynamicSections strips per-user dynamic sections from the preset
 	// prompt for cross-user prompt caching. It is sent in the initialize
-	// request, so it takes effect with Client only; one-shot Query does not
-	// run the initialize handshake and ignores it.
+	// request.
 	ExcludeDynamicSections *bool `json:"exclude_dynamic_sections,omitempty"`
 }
 

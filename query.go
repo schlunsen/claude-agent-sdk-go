@@ -11,12 +11,13 @@ import (
 	"github.com/schlunsen/claude-agent-sdk-go/types"
 )
 
-// Query executes a single Claude query in non-streaming mode and returns a channel of messages.
+// Query executes a single Claude query and returns a channel of messages.
 // This is the simplest way to interact with Claude for one-off questions or batch processing.
 //
 // The function:
 //   - Finds and connects to Claude Code CLI
-//   - Sends the prompt in non-streaming mode (--print flag)
+//   - Runs the initialize handshake, which registers hooks, CanUseTool and agents
+//   - Sends the prompt
 //   - Streams response messages to the returned channel
 //   - Automatically cleans up resources when done
 //
@@ -32,7 +33,7 @@ import (
 // default).
 //
 // Error handling:
-//   - Connection errors are returned immediately
+//   - Connection and initialization errors are returned immediately
 //   - Parse errors during message reading are sent to options.OnError callback if provided
 //   - Context cancellation is respected throughout
 //
@@ -80,12 +81,17 @@ func Query(ctx context.Context, prompt string, options *types.ClaudeAgentOptions
 		return nil, fmt.Errorf("prompt cannot be empty")
 	}
 
+	// Validate CanUseTool and route its permission prompts over stdio
+	options, err := configureCanUseTool(options)
+	if err != nil {
+		return nil, err
+	}
+
 	// Find Claude CLI path
 	cliPath := ""
 	if options.CLIPath != nil {
 		cliPath = *options.CLIPath
 	} else {
-		var err error
 		cliPath, err = transport.FindCLI()
 		if err != nil {
 			return nil, err
@@ -98,7 +104,7 @@ func Query(ctx context.Context, prompt string, options *types.ClaudeAgentOptions
 		cwd = *options.CWD
 	}
 
-	// Create transport with --print flag for non-streaming mode
+	// Copy the environment so later changes to the options do not reach it
 	env := make(map[string]string)
 	if options.Env != nil {
 		for k, v := range options.Env {
@@ -124,11 +130,20 @@ func Query(ctx context.Context, prompt string, options *types.ClaudeAgentOptions
 		return nil, types.NewCLIConnectionErrorWithCause("failed to connect to Claude CLI", err)
 	}
 
-	// Create query handler (non-streaming mode)
-	queryHandler := internal.NewQuery(ctx, transportInst, options, logger, false)
+	// Create query handler
+	queryHandler := internal.NewQuery(ctx, transportInst, options, logger, true)
 
 	// Start message processing
 	if err := queryHandler.Start(ctx); err != nil {
+		_ = transportInst.Close(ctx)
+		return nil, err
+	}
+
+	// Register hooks, agents and the other initialize options before the prompt.
+	// Without this the CLI never calls back, so a hook meant to block a tool
+	// would silently not run.
+	if _, err := queryHandler.Initialize(ctx); err != nil {
+		_ = queryHandler.Stop(ctx)
 		_ = transportInst.Close(ctx)
 		return nil, err
 	}

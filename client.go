@@ -96,15 +96,10 @@ func NewClient(ctx context.Context, options *types.ClaudeAgentOptions) (*Client,
 		options = types.NewClaudeAgentOptions()
 	}
 
-	// Validate permission callback configuration
-	if options.CanUseTool != nil && options.PermissionPromptToolName != nil {
-		return nil, fmt.Errorf("can_use_tool callback cannot be used with permission_prompt_tool_name")
-	}
-
-	// If CanUseTool is provided, automatically set PermissionPromptToolName to "stdio"
-	if options.CanUseTool != nil && options.PermissionPromptToolName == nil {
-		stdio := "stdio"
-		options.PermissionPromptToolName = &stdio
+	// Validate CanUseTool and route its permission prompts over stdio
+	options, err := configureCanUseTool(options)
+	if err != nil {
+		return nil, err
 	}
 
 	// Find CLI path
@@ -112,7 +107,6 @@ func NewClient(ctx context.Context, options *types.ClaudeAgentOptions) (*Client,
 	if options.CLIPath != nil {
 		cliPath = *options.CLIPath
 	} else {
-		var err error
 		cliPath, err = transport.FindCLI()
 		if err != nil {
 			return nil, err

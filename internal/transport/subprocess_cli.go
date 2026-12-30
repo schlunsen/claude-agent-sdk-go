@@ -691,7 +691,7 @@ func (t *SubprocessCLITransport) Close(ctx context.Context) error {
 		if t.cmd.Process != nil {
 			_ = t.cmd.Process.Kill()
 		}
-		<-done // Wait for Wait() to return
+		<-done //nolint:errcheck // the kill is reported instead
 		return types.NewProcessError("subprocess did not exit gracefully, killed")
 
 	case err := <-done:
