@@ -1,6 +1,9 @@
 package types
 
-import "encoding/json"
+import (
+	"context"
+	"encoding/json"
+)
 
 // PermissionMode represents the permission mode for Claude.
 type PermissionMode string
@@ -376,6 +379,10 @@ type SDKControlResponse struct {
 // MCPServer represents an MCP server interface for handling MCP messages.
 // This is a minimal interface for routing MCP JSONRPC messages.
 // Concrete implementations can use the MCP SDK or custom logic.
+//
+// Requests may arrive concurrently. A message without an "id" is a notification:
+// whatever is returned for it is ignored. An implementation that answers
+// "initialize" with a "method not found" error gets the default handshake.
 type MCPServer interface {
 	// HandleMessage handles an incoming JSONRPC message and returns the response.
 	HandleMessage(message map[string]interface{}) (map[string]interface{}, error)
@@ -385,6 +392,16 @@ type MCPServer interface {
 
 	// Version returns the server version.
 	Version() string
+}
+
+// MCPServerWithContext is an optional extension of MCPServer. The SDK calls
+// HandleMessageContext instead of HandleMessage on servers that implement it;
+// ctx is cancelled when the query or client is closed.
+type MCPServerWithContext interface {
+	MCPServer
+
+	// HandleMessageContext is HandleMessage with a context.
+	HandleMessageContext(ctx context.Context, message map[string]interface{}) (map[string]interface{}, error)
 }
 
 // ContextUsageCategory represents a single context usage category

@@ -242,8 +242,10 @@ func TestSDKMCPServer_HandleListTools(t *testing.T) {
 	if tools[1]["name"] != "multiply" || tools[1]["description"] != "Multiply numbers" {
 		t.Fatal("second tool mismatch")
 	}
-	if tools[1]["inputSchema"] != nil {
-		t.Fatal("unexpected inputSchema for multiply tool")
+	// MCP requires an inputSchema even for a tool that declares none
+	schema, _ := tools[1]["inputSchema"].(map[string]interface{})
+	if schema["type"] != "object" {
+		t.Fatalf("multiply inputSchema = %v, want an object schema", tools[1]["inputSchema"])
 	}
 }
 

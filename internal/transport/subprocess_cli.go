@@ -640,14 +640,14 @@ func (t *SubprocessCLITransport) buildCommandArgs() []string {
 		t.logger.Debug("Setting settings file: %s", *t.options.Settings)
 	}
 
-	// Add MCP servers configuration (marshaled as JSON)
-	if t.options != nil && t.options.McpServers != nil {
-		mcpJSON, err := json.Marshal(t.options.McpServers)
+	// Add MCP servers configuration
+	if t.options != nil {
+		mcpArgs, err := mcpConfigArgs(t.options.McpServers)
 		if err != nil {
 			t.logger.Warning("Failed to marshal MCP servers config to JSON: %v", err)
-		} else {
-			args = append(args, "--mcp-config", string(mcpJSON))
-			t.logger.Debug("Setting MCP config: %s", string(mcpJSON))
+		} else if len(mcpArgs) > 0 {
+			args = append(args, mcpArgs...)
+			t.logger.Debug("Setting MCP config: %v", mcpArgs)
 		}
 	}
 

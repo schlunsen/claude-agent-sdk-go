@@ -6,7 +6,7 @@ This example demonstrates how to create a simple MCP (Model Context Protocol) se
 
 - **Minimal Boilerplate**: The factory function `NewSDKMCPServer()` handles all JSON-RPC message routing
 - **Type-Safe Tools**: Define tools with a simple struct that includes name, description, schema, and handler
-- **Input Validation**: Optional JSON schema validation for tool inputs
+- **Input Schema**: Optional JSON schema that tells Claude which inputs a tool takes (the SDK does not validate against it)
 - **Error Handling**: Proper JSONRPC error responses with correct error codes
 
 ## What This Example Shows
@@ -38,7 +38,8 @@ calculator, err := types.NewSDKMCPServer("calculator",
 
 ```go
 options := sdk.NewClaudeAgentOptions().
-    WithMCPServer("calculator", calculator)
+    WithMcpServers(map[string]interface{}{"calculator": calculator}).
+    WithAllowedTools("mcp__calculator__add")
 
 messages, _ := sdk.Query(ctx, "What is 15 * 23?", options)
 ```
@@ -130,7 +131,7 @@ The factory provides proper JSONRPC error responses:
 - **-32600**: Invalid Request (missing/malformed JSON-RPC)
 - **-32601**: Method not found (unknown RPC method)
 - **-32602**: Invalid params (missing or malformed parameters)
-- **-32603**: Internal error (tool not found or execution failed)
+- **-32603**: Internal error (tool not found). A handler that returns an error is reported to Claude as a tool result with `isError` set, not as a JSON-RPC error
 
 ## Advanced Usage
 

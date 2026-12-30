@@ -18,6 +18,22 @@ type ToolAnnotations struct {
 	MaxResultSizeChars *int  `json:"maxResultSizeChars,omitempty"` // Maximum result size before spilling to storage
 }
 
+// mcpHints returns the annotations under the names the MCP specification uses
+// in tools/list. (The JSON tags match the CLI's MCP status response instead.)
+func (a *ToolAnnotations) mcpHints() map[string]interface{} {
+	hints := map[string]interface{}{}
+	if a.ReadOnly != nil {
+		hints["readOnlyHint"] = *a.ReadOnly
+	}
+	if a.Destructive != nil {
+		hints["destructiveHint"] = *a.Destructive
+	}
+	if a.OpenWorld != nil {
+		hints["openWorldHint"] = *a.OpenWorld
+	}
+	return hints
+}
+
 // Tool represents an MCP tool that can be called by Claude.
 // This is used with the MCP server factory to simplify tool registration.
 type Tool struct {
@@ -30,7 +46,8 @@ type Tool struct {
 	Description string
 
 	// InputSchema is an optional JSON Schema (as a map) describing the tool's input parameters.
-	// If nil, no input validation is performed.
+	// If nil, the tool is listed as taking an object with no described properties.
+	// The SDK does not validate arguments against it.
 	//
 	// Example:
 	//  map[string]interface{}{
@@ -70,7 +87,8 @@ func (t *Tool) Validate() error {
 }
 
 // SDKMCPServer is a simple MCP server implementation created by the factory function.
-// It handles JSON-RPC 2.0 message routing for list_tools and call_tool methods.
+// It handles JSON-RPC 2.0 message routing for the initialize, ping, tools/list
+// and tools/call methods.
 type SDKMCPServer struct {
 	name      string
 	version   string
@@ -89,23 +107,97 @@ func (s *SDKMCPServer) Version() string {
 }
 
 // HandleMessage handles incoming JSON-RPC 2.0 messages.
-// It routes messages to the appropriate handler (list_tools or call_tool).
+// It routes messages to the appropriate handler.
 func (s *SDKMCPServer) HandleMessage(message map[string]interface{}) (map[string]interface{}, error) {
+	return s.HandleMessageContext(context.Background(), message)
+}
+
+// HandleMessageContext is HandleMessage with a context, which is passed on to
+// tool handlers. It returns a nil response for notifications.
+func (s *SDKMCPServer) HandleMessageContext(ctx context.Context, message map[string]interface{}) (map[string]interface{}, error) {
 	// Extract the method field
 	method, ok := message["method"].(string)
 	if !ok {
 		return s.errorResponse(message, -32600, "Invalid Request: missing or non-string method"), nil
 	}
 
+	// Notifications (notifications/initialized, for one) get no reply.
+	if _, isRequest := message["id"]; !isRequest {
+		return nil, nil
+	}
+
 	// Route to appropriate handler
 	switch method {
+	case "initialize":
+		return MCPInitializeResponse(s, message), nil
+	case "ping":
+		return map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      message["id"],
+			"result":  map[string]interface{}{},
+		}, nil
 	case "tools/list":
 		return s.handleListTools(message)
 	case "tools/call":
-		return s.handleCallTool(message)
+		return s.handleCallTool(ctx, message)
 	default:
 		return s.errorResponse(message, -32601, "Method not found: "+method), nil
 	}
+}
+
+// defaultMCPProtocolVersion is offered when the client asks for a version this
+// implementation does not know.
+const defaultMCPProtocolVersion = "2025-11-25"
+
+// supportedMCPProtocolVersions are the MCP revisions whose handshake and tools
+// methods match what SDKMCPServer implements.
+var supportedMCPProtocolVersions = map[string]bool{
+	"2024-11-05":              true,
+	"2025-03-26":              true,
+	"2025-06-18":              true,
+	defaultMCPProtocolVersion: true,
+}
+
+// MCPInitializeResponse builds the reply to an MCP "initialize" request for a
+// server that offers tools. MCPServer implementations can use it to answer the
+// handshake.
+func MCPInitializeResponse(server MCPServer, request map[string]interface{}) map[string]interface{} {
+	version := defaultMCPProtocolVersion
+	if params, ok := request["params"].(map[string]interface{}); ok {
+		if requested, ok := params["protocolVersion"].(string); ok && supportedMCPProtocolVersions[requested] {
+			version = requested
+		}
+	}
+	return map[string]interface{}{
+		"jsonrpc": "2.0",
+		"id":      request["id"],
+		"result": map[string]interface{}{
+			"protocolVersion": version,
+			"capabilities": map[string]interface{}{
+				"tools": map[string]interface{}{},
+			},
+			"serverInfo": map[string]interface{}{
+				"name":    server.Name(),
+				"version": server.Version(),
+			},
+		},
+	}
+}
+
+// objectSchema returns schema with the "type": "object" that MCP requires of
+// an inputSchema, adding it if schema is nil or leaves it out.
+func objectSchema(schema map[string]interface{}) map[string]interface{} {
+	if _, ok := schema["type"]; ok {
+		return schema
+	}
+	out := map[string]interface{}{"type": "object"}
+	for key, value := range schema {
+		out[key] = value
+	}
+	if _, ok := out["properties"]; !ok {
+		out["properties"] = map[string]interface{}{}
+	}
+	return out
 }
 
 // handleListTools returns the list of available tools.
@@ -117,14 +209,18 @@ func (s *SDKMCPServer) handleListTools(message map[string]interface{}) (map[stri
 		toolMap := map[string]interface{}{
 			"name":        tool.Name,
 			"description": tool.Description,
-		}
-
-		if tool.InputSchema != nil {
-			toolMap["inputSchema"] = tool.InputSchema
+			"inputSchema": objectSchema(tool.InputSchema),
 		}
 
 		if tool.Annotations != nil {
-			toolMap["annotations"] = tool.Annotations
+			if hints := tool.Annotations.mcpHints(); len(hints) > 0 {
+				toolMap["annotations"] = hints
+			}
+			// MCP clients drop annotations they do not know, so this one
+			// travels in _meta.
+			if size := tool.Annotations.MaxResultSizeChars; size != nil {
+				toolMap["_meta"] = map[string]interface{}{"anthropic/maxResultSizeChars": *size}
+			}
 		}
 
 		tools = append(tools, toolMap)
@@ -141,7 +237,7 @@ func (s *SDKMCPServer) handleListTools(message map[string]interface{}) (map[stri
 }
 
 // handleCallTool executes a tool and returns its result.
-func (s *SDKMCPServer) handleCallTool(message map[string]interface{}) (map[string]interface{}, error) {
+func (s *SDKMCPServer) handleCallTool(ctx context.Context, message map[string]interface{}) (map[string]interface{}, error) {
 	// Extract tool name and arguments
 	params, ok := message["params"].(map[string]interface{})
 	if !ok {
@@ -165,10 +261,17 @@ func (s *SDKMCPServer) handleCallTool(message map[string]interface{}) (map[strin
 	}
 
 	// Call the tool handler
-	ctx := context.Background()
 	result, err := tool.Handler(ctx, args)
 	if err != nil {
-		return s.errorResponse(message, -32603, "Tool execution failed: "+err.Error()), nil
+		// A failed tool is a result Claude can read, not a protocol error.
+		return map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      message["id"],
+			"result": map[string]interface{}{
+				"content": []map[string]interface{}{{"type": "text", "text": err.Error()}},
+				"isError": true,
+			},
+		}, nil
 	}
 
 	// Format the result as content blocks
@@ -263,10 +366,19 @@ func marshalToJSON(v interface{}) ([]byte, error) {
 type McpServerConnectionStatus string
 
 const (
-	McpConnectionConnected    McpServerConnectionStatus = "connected"
+	McpConnectionConnected McpServerConnectionStatus = "connected"
+	McpConnectionFailed    McpServerConnectionStatus = "failed"
+	McpConnectionNeedsAuth McpServerConnectionStatus = "needs-auth"
+	McpConnectionPending   McpServerConnectionStatus = "pending"
+	McpConnectionDisabled  McpServerConnectionStatus = "disabled"
+
+	// Deprecated: the CLI does not report this status; see McpConnectionFailed
+	// and McpConnectionDisabled.
 	McpConnectionDisconnected McpServerConnectionStatus = "disconnected"
-	McpConnectionConnecting   McpServerConnectionStatus = "connecting"
-	McpConnectionError        McpServerConnectionStatus = "error"
+	// Deprecated: the CLI does not report this status; use McpConnectionPending.
+	McpConnectionConnecting McpServerConnectionStatus = "connecting"
+	// Deprecated: the CLI does not report this status; use McpConnectionFailed.
+	McpConnectionError McpServerConnectionStatus = "error"
 )
 
 // McpToolInfo represents information about a tool provided by an MCP server.
@@ -276,18 +388,28 @@ type McpToolInfo struct {
 	Annotations *ToolAnnotations `json:"annotations,omitempty"`
 }
 
-// McpServerInfo represents detailed information about an MCP server.
-type McpServerInfo struct {
-	Name   string                    `json:"name"`
-	Status McpServerConnectionStatus `json:"status"`
-	Tools  []McpToolInfo             `json:"tools,omitempty"`
-	Error  *string                   `json:"error,omitempty"`
-	Config map[string]interface{}    `json:"config,omitempty"`
+// McpServerImplementation is the name and version a server reported about
+// itself in the MCP handshake.
+type McpServerImplementation struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
 }
 
-// McpStatusResponse represents the typed response from GetMcpStatus.
+// McpServerInfo represents the status of one configured MCP server.
+type McpServerInfo struct {
+	Name       string                    `json:"name"` // Server name as configured
+	Status     McpServerConnectionStatus `json:"status"`
+	ServerInfo *McpServerImplementation  `json:"serverInfo,omitempty"` // Available when connected
+	Tools      []McpToolInfo             `json:"tools,omitempty"`      // Available when connected
+	Error      *string                   `json:"error,omitempty"`      // Available when failed
+	Config     map[string]interface{}    `json:"config,omitempty"`
+	Scope      *string                   `json:"scope,omitempty"` // e.g. "project", "user", "local"
+}
+
+// McpStatusResponse is the shape of the map GetMcpStatus returns, for decoding
+// it into typed values.
 type McpStatusResponse struct {
-	Servers []McpServerInfo `json:"servers"`
+	Servers []McpServerInfo `json:"mcpServers"`
 }
 
 // NewSDKMCPServer creates a new MCP server with the given name and tools.
@@ -321,7 +443,8 @@ type McpStatusResponse struct {
 //	}
 //
 //	opts := types.NewClaudeAgentOptions().
-//	  WithMCPServer("calculator", server)
+//	  WithMcpServers(map[string]interface{}{"calculator": server}).
+//	  WithAllowedTools("mcp__calculator__add")
 func NewSDKMCPServer(name string, tools ...Tool) (*SDKMCPServer, error) {
 	if name == "" {
 		return nil, NewValidationError("server name is required")

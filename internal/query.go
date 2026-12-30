@@ -101,6 +101,7 @@ func NewQuery(ctx context.Context, transport transport.Transport, opts *types.Cl
 		optionsEnv = opts.Env
 	}
 	q.run = newRunTracker(q.canUseTool != nil || len(q.hooks) > 0, RunEndCeiling(optionsEnv))
+	q.registerSDKMCPServers(opts)
 
 	return q
 }
@@ -760,7 +761,7 @@ func (q *Query) handleMCPMessage(requestData map[string]interface{}) (map[string
 	}
 
 	// Route message to MCP server
-	mcpResponse, err := server.HandleMessage(message)
+	mcpResponse, err := callMCPServer(q.ctx, server, message)
 	if err != nil {
 		// Return JSONRPC error response
 		messageID := message["id"]

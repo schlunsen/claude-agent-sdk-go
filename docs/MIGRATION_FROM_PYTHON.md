@@ -412,7 +412,8 @@ func main() {
     )
 
     options := sdk.NewClaudeAgentOptions().
-        WithMCPServer("calculator", calculator)
+        WithMcpServers(map[string]interface{}{"calculator": calculator}).
+        WithAllowedTools("mcp__calculator__add")
 
     // ... rest of code
 }
