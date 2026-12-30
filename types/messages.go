@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 )
 
@@ -229,9 +230,48 @@ func decodeLenient(data []byte, v interface{}) error {
 	err := json.Unmarshal(data, v)
 	var mismatch *json.UnmarshalTypeError
 	if errors.As(err, &mismatch) {
+		clearMismatched(reflect.ValueOf(v), data)
 		return nil
 	}
 	return err
+}
+
+// clearMismatched sets back to nil the pointer fields of v whose value in data
+// has the wrong type. encoding/json allocates a pointer before it notices the
+// mismatch, which would leave a zero value that looks like one the CLI sent.
+func clearMismatched(v reflect.Value, data []byte) {
+	for v.Kind() == reflect.Pointer && !v.IsNil() {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return
+	}
+	var object map[string]json.RawMessage
+	if json.Unmarshal(data, &object) != nil {
+		return
+	}
+	for i := 0; i < v.NumField(); i++ {
+		field, info := v.Field(i), v.Type().Field(i)
+		key, _, _ := strings.Cut(info.Tag.Get("json"), ",")
+		if info.Anonymous && key == "" {
+			clearMismatched(field, data)
+			continue
+		}
+		raw, ok := object[key]
+		if !ok || !field.CanSet() {
+			continue
+		}
+		if field.Kind() == reflect.Pointer && !field.IsNil() {
+			var mismatch *json.UnmarshalTypeError
+			probe := reflect.New(field.Type().Elem())
+			if errors.As(json.Unmarshal(raw, probe.Interface()), &mismatch) &&
+				(probe.Elem().Kind() != reflect.Struct || raw[0] != '{') {
+				field.SetZero()
+				continue
+			}
+		}
+		clearMismatched(field, raw)
+	}
 }
 
 // isJSONValue reports whether raw holds a value other than null.
