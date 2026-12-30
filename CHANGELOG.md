@@ -12,10 +12,13 @@ All notable changes to the Claude Agent SDK for Go are documented in this file.
   `IncludeHookEvents`, so code that skips system messages now sees them.
 - **Breaking:** `PermissionRequestHookSpecificOutput` has `Decision`, the field the CLI reads,
   in place of `PermissionDecision` and `PermissionDecisionReason`.
+- An error from an in-process MCP tool handler reaches Claude as an error result it can react to,
+  instead of a protocol error.
 
 ### Deprecated
 - `AgentDefinition.ExecutionMode` and `Timeout`: Claude Code has no such settings, and they are
   no longer sent.
+- The three `McpServerConnectionStatus` values the CLI never sends.
 
 ### Fixed
 - **Hooks, `CanUseTool` and `Agents` now work with `Query`.** They were silently ignored,
@@ -38,6 +41,10 @@ All notable changes to the Claude Agent SDK for Go are documented in this file.
 - A permission denial without a message gets a default one, since the API rejects empty content.
 - A field of an unexpected type no longer loses a whole assistant, result, task or rate limit
   message.
+- In-process MCP servers work in `Query` and `Client`: they answer the MCP handshake and are
+  registered with the CLI.
+- `WithMcpServers` maps and file paths produce a `--mcp-config` value the CLI accepts.
+- `McpStatusResponse.Servers` is filled in; it was always empty.
 
 ### Added
 - `types.ErrorMessage`: the last message on a `Query` channel when the CLI failed.
@@ -48,6 +55,8 @@ All notable changes to the Claude Agent SDK for Go are documented in this file.
 - `ResultMessage.Errors`, `TerminalReason` and `APIErrorStatus`; `ProcessError.Stderr`.
 - Task messages carry `Description`, `ToolUseID`, `UUID`, `Usage`, `LastToolName`, `Summary` and
   `OutputFile`, where the CLI sends them.
+- `types.MCPServerWithContext`: tool handlers get a context that is cancelled when the session
+  closes.
 
 ## [0.13.0] - 2026-10-09
 
