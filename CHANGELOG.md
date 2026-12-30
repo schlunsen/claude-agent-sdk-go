@@ -2,7 +2,7 @@
 
 All notable changes to the Claude Agent SDK for Go are documented in this file.
 
-## [Unreleased]
+## [0.14.0] - 2026-12-30
 
 ### Changed
 - **Breaking:** rate limit events arrive as `*RateLimitEvent`; they used to be an untyped
