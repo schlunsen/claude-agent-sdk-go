@@ -736,14 +736,14 @@ func TestForkSessionFlag(t *testing.T) {
 			t.Logf("CLI args: %v", args)
 
 			// Check for --resume flag
-			hasResumeFlag := contains(args, "--resume")
+			hasResumeFlag := hasFlag(args, "--resume")
 			if hasResumeFlag != tt.wantResumeFlag {
 				t.Errorf("--resume flag present = %v, want %v", hasResumeFlag, tt.wantResumeFlag)
 			}
 
 			// Check for session ID if resume flag is expected
 			if tt.wantResumeFlag {
-				hasSessionID := contains(args, tt.resumeSessionID)
+				hasSessionID := contains(args, "--resume="+tt.resumeSessionID)
 				if !hasSessionID {
 					t.Errorf("session ID %q not found in args: %v", tt.resumeSessionID, args)
 				}

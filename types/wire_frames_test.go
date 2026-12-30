@@ -95,6 +95,7 @@ func TestAssistantMalformedOptionalField(t *testing.T) {
 func TestAssistantMalformedContentFails(t *testing.T) {
 	for _, frame := range []string{
 		`{"type":"assistant","message":"text"}`,
+		`{"type":"assistant","message":{"model":"m","content":"text"}}`,
 		`{"type":"assistant","content":"text"}`,
 	} {
 		if _, err := UnmarshalMessage([]byte(frame)); err == nil {

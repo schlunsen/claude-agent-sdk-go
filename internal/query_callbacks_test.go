@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/schlunsen/claude-agent-sdk-go/internal/log"
 	"github.com/schlunsen/claude-agent-sdk-go/types"
@@ -17,7 +18,7 @@ func runHook(t *testing.T, request map[string]interface{}, output interface{}) (
 		gotID = id
 		return output, nil
 	})
-	response, err := q.handleHookCallback(request)
+	response, err := q.handleHookCallback(context.Background(), request)
 	return response, gotID, err
 }
 
@@ -85,7 +86,7 @@ func TestPermissionDenyMessage(t *testing.T) {
 				return tt.result, nil
 			})
 		q := NewQuery(context.Background(), newMockTransport(), opts, log.NewLogger(false), true)
-		response, err := q.handlePermissionRequest(map[string]interface{}{
+		response, err := q.handlePermissionRequest(context.Background(), map[string]interface{}{
 			"tool_name": "Bash", "input": map[string]interface{}{},
 		})
 		if err != nil || response["behavior"] != "deny" || response["message"] != tt.want {
@@ -129,5 +130,92 @@ func TestGetServerInfoReturnsInitializeResult(t *testing.T) {
 	}
 	if sent := transport.getWrittenData(); len(sent) != 0 {
 		t.Errorf("GetServerInfo sent %v", sent)
+	}
+}
+
+// A cancelled request must stop its callback, get no reply and stay out of the
+// consumer's stream.
+func TestControlCancelRequest(t *testing.T) {
+	started, stopped := make(chan struct{}), make(chan struct{})
+	opts := types.NewClaudeAgentOptions().WithCanUseTool(
+		func(ctx context.Context, _ string, _ map[string]interface{}, _ types.ToolPermissionContext) (interface{}, error) {
+			close(started)
+			<-ctx.Done()
+			close(stopped)
+			return types.PermissionResultAllow{}, nil
+		})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	transport := newMockTransport()
+	q := NewQuery(ctx, transport, opts, log.NewLogger(false), true)
+	if err := q.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	send := func(frame string) {
+		msg, err := types.UnmarshalMessage([]byte(frame))
+		if err != nil {
+			t.Fatal(err)
+		}
+		transport.messagesChan <- msg
+	}
+	send(`{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}`)
+	<-started
+	send(`{"type":"keep_alive"}`)
+	send(`{"type":"control_cancel_request","request_id":"r1"}`)
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("the callback was not cancelled")
+	}
+	send(`{"type":"result","subtype":"success","session_id":"s"}`)
+	select {
+	case msg := <-q.GetMessages(ctx):
+		if _, ok := msg.(*types.ResultMessage); !ok {
+			t.Errorf("the consumer got %#v", msg)
+		}
+	case <-ctx.Done():
+		t.Fatal("no result")
+	}
+	// The handler goroutine may still be finishing; give a wrong reply time.
+	time.Sleep(50 * time.Millisecond)
+	if sent := transport.getWrittenData(); len(sent) != 0 {
+		t.Errorf("replied to a cancelled request: %v", sent)
+	}
+}
+
+func TestUpdatedPermissionsDefaultToSession(t *testing.T) {
+	updates := []types.PermissionUpdate{{Type: "addDirectories", Directories: []string{"/a"}}}
+	opts := types.NewClaudeAgentOptions().WithCanUseTool(
+		func(context.Context, string, map[string]interface{}, types.ToolPermissionContext) (interface{}, error) {
+			return types.PermissionResultAllow{UpdatedPermissions: updates}, nil
+		})
+	q := NewQuery(context.Background(), newMockTransport(), opts, log.NewLogger(false), true)
+	response, err := q.handlePermissionRequest(context.Background(), map[string]interface{}{
+		"tool_name": "Bash", "input": map[string]interface{}{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, _ := response["updatedPermissions"].([]types.PermissionUpdate)
+	if len(sent) != 1 || sent[0].Destination == nil || *sent[0].Destination != types.DestinationSession {
+		t.Errorf("updatedPermissions = %+v", sent)
+	}
+	if updates[0].Destination != nil {
+		t.Error("the caller's update was modified")
+	}
+}
+
+func TestInitializeAgentWithoutTools(t *testing.T) {
+	request := initializeRequestFor(t, types.NewClaudeAgentOptions().
+		WithAgent("none", types.AgentDefinition{Description: "d", Prompt: "p", Tools: []string{}}).
+		WithAgent("unset", types.AgentDefinition{Description: "d", Prompt: "p"}))
+	agents, _ := request["agents"].(map[string]interface{})
+	none, _ := agents["none"].(map[string]interface{})
+	if tools, ok := none["tools"].([]interface{}); !ok || len(tools) != 0 {
+		t.Errorf("tools = %v, want an empty list", none["tools"])
+	}
+	unset, _ := agents["unset"].(map[string]interface{})
+	if tools, sent := unset["tools"]; sent {
+		t.Errorf("tools = %v, want none sent", tools)
 	}
 }

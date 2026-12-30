@@ -7,7 +7,7 @@ All notable changes to the Claude Agent SDK for Go are documented in this file.
 ### Changed
 - **Breaking:** rate limit events arrive as `*RateLimitEvent`; they used to be an untyped
   `*SystemMessage`. `RateLimitInfo.ResetsAt` and `OverageResetsAt` are now `*int64` Unix seconds.
-- Hook events (`hook_started`, `hook_response`) arrive as `*HookEventMessage`, not
+- **Breaking:** hook events (`hook_started`, `hook_response`) arrive as `*HookEventMessage`, not
   `*SystemMessage`. The CLI sends them for `SessionStart` and `Setup` hooks even without
   `IncludeHookEvents`, so code that skips system messages now sees them.
 - **Breaking:** `PermissionRequestHookSpecificOutput` has `Decision`, the field the CLI reads,
@@ -18,10 +18,17 @@ All notable changes to the Claude Agent SDK for Go are documented in this file.
   CLI expects, and `SandboxSettings.IgnoreViolations` is no longer a pointer.
 - `Connect` and `Query` return an error, instead of starting without what was asked for, when
   settings used with a sandbox cannot be loaded, a skill name is invalid, a `json_schema` output
-  format has no schema, `SystemPrompt` has an unsupported type, or a sandbox sets only the
+  format has no schema, `McpServers` cannot be encoded, `SystemPrompt` has an unsupported type, or a sandbox sets only the
   unsupported container fields.
-- `Skills` allows the `Skill` tool and, when `SettingSources` is nil, loads user and project
-  settings.
+- `Skills` allows the `Skill` tool and, when `SettingSources` is nil, loads only the user and
+  project settings, as the Python SDK does. **`.claude/settings.local.json` is then not loaded**,
+  including its permission rules and hooks; set `SettingSources` to include it.
+- A run that ends in an error result, such as `error_max_turns`, delivers the `ResultMessage` and
+  then a `*types.ErrorMessage` on a `Query` channel.
+- An `AgentDefinition` with an empty, non-nil `Tools` list has no tools; it used to inherit all.
+- `SDKMCPServer.HandleMessage` returns nil for a message without an `id`, which is a notification.
+  Tool listings always have an `inputSchema`, and use the standard annotation names such as
+  `readOnlyHint`.
 - `WithSettingSources()` without arguments turns filesystem settings off.
 
 ### Deprecated
@@ -62,6 +69,13 @@ All notable changes to the Claude Agent SDK for Go are documented in this file.
 - `OutputFormat` with `type: json_schema` sends the schema, not the wrapper the CLI rejects.
 - `ExtraArgs`, `TaskBudget`, adaptive and disabled `Thinking`, `Thinking.Display` and an empty
   `SettingSources` list reach the CLI; they were dropped.
+- When the CLI cancels a hook, permission or MCP request, the context of its callback is cancelled
+  and no reply is sent. The CLI's `control_cancel_request` and `keep_alive` frames no longer reach
+  the message stream.
+- A `Resume` value that starts with `-` cannot be read as a CLI option.
+- A permission update without a `Destination` is sent with `session`; the CLI ignored every update
+  in the reply otherwise.
+- Debug logs no longer contain `Settings` and MCP server configuration, which can hold secrets.
 - `MaxBudgetUSD` is no longer rounded to cents, which turned small budgets into `0.00`.
 
 ### Added
@@ -73,6 +87,8 @@ All notable changes to the Claude Agent SDK for Go are documented in this file.
 - `ResultMessage.Errors`, `TerminalReason` and `APIErrorStatus`; `ProcessError.Stderr`.
 - Task messages carry `Description`, `ToolUseID`, `UUID`, `Usage`, `LastToolName`, `Summary` and
   `OutputFile`, where the CLI sends them.
+- `types.MCPInitializeResponse`, `McpServerImplementation`, `McpServerInfo.ServerInfo` and `Scope`,
+  and constants for the MCP connection statuses the CLI sends.
 - `types.MCPServerWithContext`: tool handlers get a context that is cancelled when the session
   closes.
 

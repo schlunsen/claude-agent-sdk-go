@@ -310,3 +310,57 @@ func TestSystemPromptPointers(t *testing.T) {
 		}
 	}
 }
+
+func TestResumeCannotInjectAFlag(t *testing.T) {
+	id := "--dangerously-skip-permissions"
+	tr := NewSubprocessCLITransport("claude", "", nil, log.NewLogger(false), id, types.NewClaudeAgentOptions())
+	args := tr.buildCommandArgs()
+	if !contains(args, "--resume="+id) || contains(args, id) {
+		t.Errorf("args = %q", args)
+	}
+}
+
+func TestEmptySettingsFallBackToExtraArg(t *testing.T) {
+	extra := `{"permissions":{"deny":["Bash"]}}`
+	settings := settingsFor(t, types.NewClaudeAgentOptions().
+		WithSettings("").
+		WithExtraArg("settings", &extra).
+		WithSandbox(&types.SandboxSettings{Enabled: boolPtr(true)}))
+	assertJSON(t, settings, `{"permissions":{"deny":["Bash"]},"sandbox":{"enabled":true}}`)
+}
+
+func TestUnencodableMcpServersFail(t *testing.T) {
+	opts := types.NewClaudeAgentOptions().WithMcpServers(map[string]interface{}{"x": make(chan int)})
+	if _, err := argsFor(t, opts); err == nil {
+		t.Error("no error for a server that cannot be encoded")
+	}
+}
+
+// Options read from a JSON file hold generic lists and maps.
+func TestOptionsDecodedFromJSON(t *testing.T) {
+	var opts types.ClaudeAgentOptions
+	if err := json.Unmarshal([]byte(`{"skills":["pdf"],"system_prompt":{"type":"preset","preset":"claude_code","append":"more"}}`), &opts); err != nil {
+		t.Fatal(err)
+	}
+	args, err := argsFor(t, &opts)
+	if err != nil {
+		t.Fatalf("argsErr: %v", err)
+	}
+	if got := flagValues(args, "--allowedTools"); len(got) != 1 || got[0] != "Skill(pdf)" {
+		t.Errorf("--allowedTools = %q", got)
+	}
+	if got := flagValues(args, "--append-system-prompt"); len(got) != 1 || got[0] != "more" {
+		t.Errorf("--append-system-prompt = %q", got)
+	}
+}
+
+func TestRedactArgs(t *testing.T) {
+	args := []string{"--settings", "secret", "--mcp-config", "secret", "--model", "m"}
+	got := strings.Join(redactArgs(args), " ")
+	if strings.Contains(got, "secret") || !strings.Contains(got, "--model m") {
+		t.Errorf("redacted = %q", got)
+	}
+	if args[1] != "secret" {
+		t.Error("the caller's arguments were modified")
+	}
+}

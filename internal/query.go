@@ -32,6 +32,7 @@ type Query struct {
 	// Request tracking
 	mu                 sync.Mutex
 	requestMap         map[string]chan responseResult
+	inflight           map[string]context.CancelFunc // CLI requests being handled
 	nextRequestID      int64
 	hookCallbacks      map[string]types.HookCallbackFunc
 	nextHookCallbackID int64
@@ -78,6 +79,10 @@ type responseResult struct {
 	err      error
 }
 
+// normalizeSkills is transport.NormalizeSkills, named here because NewQuery has
+// a parameter called transport.
+var normalizeSkills = transport.NormalizeSkills
+
 // NewQuery creates a new Query handler.
 func NewQuery(ctx context.Context, transport transport.Transport, opts *types.ClaudeAgentOptions, logger *log.Logger, isStreamingMode bool) *Query {
 	queryCtx, cancel := context.WithCancel(ctx)
@@ -88,6 +93,7 @@ func NewQuery(ctx context.Context, transport transport.Transport, opts *types.Cl
 		cancel:          cancel,
 		logger:          logger,
 		requestMap:      make(map[string]chan responseResult),
+		inflight:        make(map[string]context.CancelFunc),
 		hookCallbacks:   make(map[string]types.HookCallbackFunc),
 		messagesChan:    make(chan types.Message, 100),
 		stopChan:        make(chan struct{}),
@@ -102,7 +108,7 @@ func NewQuery(ctx context.Context, transport transport.Transport, opts *types.Cl
 		q.hooks = opts.Hooks
 		q.agents = opts.Agents
 		q.excludeDynamicSections = presetExcludeDynamicSections(opts.SystemPrompt)
-		if skills, ok := opts.Skills.([]string); ok {
+		if skills, ok := normalizeSkills(opts.Skills).([]string); ok {
 			q.skills = append([]string{}, skills...) // non-nil: an empty list hides every skill
 		}
 		optionsEnv = opts.Env
@@ -116,7 +122,7 @@ func NewQuery(ctx context.Context, transport transport.Transport, opts *types.Cl
 // presetExcludeDynamicSections returns the ExcludeDynamicSections flag of a
 // SystemPromptPreset (by value or pointer), or nil for any other system prompt.
 func presetExcludeDynamicSections(systemPrompt interface{}) *bool {
-	switch sp := systemPrompt.(type) {
+	switch sp := transport.NormalizeSystemPrompt(systemPrompt).(type) {
 	case types.SystemPromptPreset:
 		return sp.ExcludeDynamicSections
 	case *types.SystemPromptPreset:
@@ -223,7 +229,7 @@ func (q *Query) Initialize(ctx context.Context) (map[string]interface{}, error) 
 				"description": agent.Description,
 				"prompt":      agent.Prompt,
 			}
-			if len(agent.Tools) > 0 {
+			if agent.Tools != nil { // an empty list means no tools, not all of them
 				agentDef["tools"] = agent.Tools
 			}
 			if len(agent.Skills) > 0 {
@@ -444,10 +450,34 @@ func (q *Query) routeMessage(msg types.Message) error {
 	if msgType == "control_request" {
 		q.logger.Debug("Handling control request from CLI")
 		if sysMsg, ok := msg.(*types.SystemMessage); ok {
-			go q.handleControlRequest(sysMsg)
+			// Registered here, not in the goroutine, so a cancellation that
+			// follows at once finds it.
+			ctx, cancel := context.WithCancel(q.ctx)
+			if sysMsg.RequestID != "" {
+				q.mu.Lock()
+				q.inflight[sysMsg.RequestID] = cancel
+				q.mu.Unlock()
+			}
+			go func() {
+				defer cancel()
+				q.handleControlRequest(ctx, sysMsg)
+			}()
 			return nil
 		}
 		return types.NewControlProtocolError("invalid control_request message type")
+	}
+
+	// The CLI gave up on a request: stop its callback, and send no reply
+	if msgType == "control_cancel_request" {
+		if sysMsg, ok := msg.(*types.SystemMessage); ok {
+			if cancel := q.takeInflight(sysMsg.RequestID); cancel != nil {
+				cancel()
+			}
+		}
+		return nil
+	}
+	if msgType == "keep_alive" {
+		return nil
 	}
 
 	// Regular message - track the run, then send to consumer
@@ -461,6 +491,16 @@ func (q *Query) routeMessage(msg types.Message) error {
 	case <-q.ctx.Done():
 		return q.ctx.Err()
 	}
+}
+
+// takeInflight removes a CLI request from the ones being handled and returns
+// its cancel function, or nil if it was finished or cancelled already.
+func (q *Query) takeInflight(requestID string) context.CancelFunc {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	cancel := q.inflight[requestID]
+	delete(q.inflight, requestID)
+	return cancel
 }
 
 // handleControlResponse handles a control response message.
@@ -513,8 +553,9 @@ func (q *Query) handleControlResponse(msg *types.SystemMessage) error {
 	return nil
 }
 
-// handleControlRequest handles an incoming control request from CLI.
-func (q *Query) handleControlRequest(msg *types.SystemMessage) {
+// handleControlRequest handles an incoming control request from CLI. ctx ends
+// when the CLI cancels the request.
+func (q *Query) handleControlRequest(ctx context.Context, msg *types.SystemMessage) {
 	q.logger.Debug("handleControlRequest: entered, msg.RequestID='%s', msg.Request=%+v", msg.RequestID, msg.Request)
 
 	// Get request ID from top-level field (CLI sends it here)
@@ -546,11 +587,11 @@ func (q *Query) handleControlRequest(msg *types.SystemMessage) {
 
 	switch subtype {
 	case "can_use_tool":
-		response, err = q.handlePermissionRequest(requestData)
+		response, err = q.handlePermissionRequest(ctx, requestData)
 	case "hook_callback":
-		response, err = q.handleHookCallback(requestData)
+		response, err = q.handleHookCallback(ctx, requestData)
 	case "mcp_message":
-		response, err = q.handleMCPMessage(requestData)
+		response, err = q.handleMCPMessage(ctx, requestData)
 	case "interrupt":
 		// Handle interrupt - just acknowledge for now
 		response = make(map[string]interface{})
@@ -559,6 +600,10 @@ func (q *Query) handleControlRequest(msg *types.SystemMessage) {
 		response = make(map[string]interface{})
 	default:
 		err = types.NewControlProtocolError("unsupported control request subtype: " + subtype)
+	}
+
+	if msg.RequestID != "" && q.takeInflight(msg.RequestID) == nil && ctx.Err() != nil {
+		return // cancelled: the CLI no longer waits for a reply
 	}
 
 	if err != nil {
@@ -570,7 +615,7 @@ func (q *Query) handleControlRequest(msg *types.SystemMessage) {
 }
 
 // handlePermissionRequest handles a permission request for tool use.
-func (q *Query) handlePermissionRequest(requestData map[string]interface{}) (map[string]interface{}, error) {
+func (q *Query) handlePermissionRequest(ctx context.Context, requestData map[string]interface{}) (map[string]interface{}, error) {
 	q.logger.Debug("handlePermissionRequest: entered, requestData=%+v", requestData)
 
 	if q.canUseTool == nil {
@@ -605,13 +650,13 @@ func (q *Query) handlePermissionRequest(requestData map[string]interface{}) (map
 		}
 	}
 
-	ctx := types.ToolPermissionContext{
+	permissionCtx := types.ToolPermissionContext{
 		Suggestions: permissionUpdates,
 	}
 
 	// Call permission callback
 	q.logger.Debug("handlePermissionRequest: CALLING canUseTool callback for tool=%s", toolName)
-	result, err := q.canUseTool(q.ctx, toolName, input, ctx)
+	result, err := q.canUseTool(ctx, toolName, input, permissionCtx)
 	q.logger.Debug("handlePermissionRequest: canUseTool callback returned: result=%+v, err=%v", result, err)
 	if err != nil {
 		q.logger.Error("handlePermissionRequest: canUseTool callback returned error: %v", err)
@@ -642,7 +687,15 @@ func (q *Query) handlePermissionRequest(requestData map[string]interface{}) (map
 			response["updatedInput"] = input
 		}
 		if len(r.UpdatedPermissions) > 0 {
-			response["updatedPermissions"] = r.UpdatedPermissions
+			// The CLI ignores every update if one has no destination.
+			updates := append([]types.PermissionUpdate(nil), r.UpdatedPermissions...)
+			for i := range updates {
+				if updates[i].Destination == nil || *updates[i].Destination == "" {
+					session := types.DestinationSession
+					updates[i].Destination = &session
+				}
+			}
+			response["updatedPermissions"] = updates
 		}
 
 	case types.PermissionResultDeny:
@@ -666,7 +719,7 @@ func (q *Query) handlePermissionRequest(requestData map[string]interface{}) (map
 }
 
 // handleHookCallback handles a hook callback request.
-func (q *Query) handleHookCallback(requestData map[string]interface{}) (map[string]interface{}, error) {
+func (q *Query) handleHookCallback(ctx context.Context, requestData map[string]interface{}) (map[string]interface{}, error) {
 	callbackID, _ := requestData["callback_id"].(string)
 	input := requestData["input"]
 	var toolUseID *string
@@ -691,7 +744,7 @@ func (q *Query) handleHookCallback(requestData map[string]interface{}) (map[stri
 	hookCtx := types.HookContext{}
 
 	// Call hook callback
-	hookOutput, err := callback(q.ctx, input, toolUseID, hookCtx)
+	hookOutput, err := callback(ctx, input, toolUseID, hookCtx)
 	if err != nil {
 		return nil, err
 	}
@@ -742,7 +795,7 @@ func hookOutputToWire(output interface{}) (map[string]interface{}, error) {
 }
 
 // handleMCPMessage handles an MCP message request.
-func (q *Query) handleMCPMessage(requestData map[string]interface{}) (map[string]interface{}, error) {
+func (q *Query) handleMCPMessage(ctx context.Context, requestData map[string]interface{}) (map[string]interface{}, error) {
 	serverName, _ := requestData["server_name"].(string)
 	message, _ := requestData["message"].(map[string]interface{})
 
@@ -771,7 +824,7 @@ func (q *Query) handleMCPMessage(requestData map[string]interface{}) (map[string
 	}
 
 	// Route message to MCP server
-	mcpResponse, err := callMCPServer(q.ctx, server, message)
+	mcpResponse, err := callMCPServer(ctx, server, message)
 	if err != nil {
 		// Return JSONRPC error response
 		messageID := message["id"]

@@ -20,7 +20,7 @@ func (t *SubprocessCLITransport) applySkillsDefaults() ([]string, []types.Settin
 	sources := t.options.SettingSources
 
 	var rules []string
-	switch skills := t.options.Skills.(type) {
+	switch skills := NormalizeSkills(t.options.Skills).(type) {
 	case nil:
 		return allowed, sources, nil
 	case string:

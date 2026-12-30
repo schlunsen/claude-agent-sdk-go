@@ -41,7 +41,7 @@ var sandboxReplacedWhole = map[string]bool{
 // settings, merged over any sandbox block the settings already have.
 //
 // Without a sandbox option, Settings is passed through untouched. With one,
-// ExtraArgs["settings"] stands in for an unset Settings, because the CLI reads
+// ExtraArgs["settings"] stands in for an unset or empty Settings, because the CLI reads
 // only the last --settings flag and a second one would discard the sandbox.
 //
 // Settings that cannot be loaded are an error: starting without them would
@@ -58,7 +58,7 @@ func (t *SubprocessCLITransport) buildSettingsValue() (string, error) {
 	if sandbox == nil {
 		return settings, nil
 	}
-	if t.options.Settings == nil {
+	if strings.TrimSpace(settings) == "" {
 		if extra := t.options.ExtraArgs[settingsExtraArg]; extra != nil {
 			settings = *extra
 		}

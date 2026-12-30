@@ -36,7 +36,7 @@ func TestNewQueryRegistersSDKMCPServers(t *testing.T) {
 	if len(q.mcpServers) != 1 {
 		t.Errorf("registered %d servers, want 1", len(q.mcpServers))
 	}
-	got, err := q.handleMCPMessage(mcpRequest("calc", map[string]interface{}{
+	got, err := q.handleMCPMessage(context.Background(), mcpRequest("calc", map[string]interface{}{
 		"jsonrpc": "2.0", "id": float64(1), "method": "tools/call",
 		"params": map[string]interface{}{"name": "add"},
 	}))
@@ -123,7 +123,7 @@ func TestToolContextCancelledOnStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() {
-		_, _ = q.handleMCPMessage(mcpRequest("s", map[string]interface{}{
+		_, _ = q.handleMCPMessage(context.Background(), mcpRequest("s", map[string]interface{}{
 			"id": 1, "method": "tools/call", "params": map[string]interface{}{"name": "wait"},
 		}))
 	}()
