@@ -1,0 +1,133 @@
+package internal
+
+import (
+	"context"
+	"testing"
+
+	"github.com/schlunsen/claude-agent-sdk-go/internal/log"
+	"github.com/schlunsen/claude-agent-sdk-go/types"
+)
+
+// runHook sends a hook_callback request to a callback that returns output.
+func runHook(t *testing.T, request map[string]interface{}, output interface{}) (map[string]interface{}, *string, error) {
+	t.Helper()
+	q := NewQuery(context.Background(), newMockTransport(), types.NewClaudeAgentOptions(), log.NewLogger(false), true)
+	var gotID *string
+	request["callback_id"] = q.registerHookCallback(func(_ context.Context, _ interface{}, id *string, _ types.HookContext) (interface{}, error) {
+		gotID = id
+		return output, nil
+	})
+	response, err := q.handleHookCallback(request)
+	return response, gotID, err
+}
+
+func TestHookCallbackToolUseID(t *testing.T) {
+	empty := map[string]interface{}{}
+	if _, id, err := runHook(t, map[string]interface{}{"tool_use_id": "toolu_1"}, empty); err != nil || id == nil || *id != "toolu_1" {
+		t.Errorf("toolUseID = %v, err = %v", id, err)
+	}
+	if _, id, err := runHook(t, map[string]interface{}{"tool_use_id": nil}, empty); err != nil || id != nil {
+		t.Errorf("without an ID: toolUseID = %v, err = %v", id, err)
+	}
+}
+
+func TestHookCallbackOutputs(t *testing.T) {
+	reason, decision := "no", "deny"
+	sync := types.SyncHookJSONOutput{
+		Reason: &reason,
+		HookSpecificOutput: &types.PreToolUseHookSpecificOutput{
+			HookEventName:      "PreToolUse",
+			PermissionDecision: &decision,
+		},
+	}
+	async := types.AsyncHookJSONOutput{Async: true}
+
+	for name, output := range map[string]interface{}{"value": sync, "pointer": &sync} {
+		response, _, err := runHook(t, map[string]interface{}{}, output)
+		specific, _ := response["hookSpecificOutput"].(map[string]interface{})
+		if err != nil || response["reason"] != "no" || specific["permissionDecision"] != "deny" {
+			t.Errorf("sync %s: response = %v, err = %v", name, response, err)
+		}
+	}
+	for name, output := range map[string]interface{}{"value": async, "pointer": &async} {
+		if response, _, err := runHook(t, map[string]interface{}{}, output); err != nil || response["async"] != true {
+			t.Errorf("async %s: response = %v, err = %v", name, response, err)
+		}
+	}
+
+	if response, _, err := runHook(t, map[string]interface{}{}, map[string]interface{}(nil)); err != nil || response == nil {
+		t.Errorf("nil map: response = %v, err = %v, want an empty object", response, err)
+	}
+	for name, output := range map[string]interface{}{
+		"nil":               nil,
+		"nil sync pointer":  (*types.SyncHookJSONOutput)(nil),
+		"nil async pointer": (*types.AsyncHookJSONOutput)(nil),
+		"unsupported type":  "allow",
+	} {
+		if response, _, err := runHook(t, map[string]interface{}{}, output); err == nil {
+			t.Errorf("%s: response = %v, want an error", name, response)
+		}
+	}
+}
+
+func TestPermissionDenyMessage(t *testing.T) {
+	const fallback = "Permission to use Bash has been denied."
+	for _, tt := range []struct {
+		result interface{}
+		want   string
+	}{
+		{types.PermissionResultDeny{}, fallback},
+		{&types.PermissionResultDeny{Message: " \n"}, fallback},
+		{&types.PermissionResultDeny{Message: "Not now"}, "Not now"},
+	} {
+		opts := types.NewClaudeAgentOptions().WithCanUseTool(
+			func(context.Context, string, map[string]interface{}, types.ToolPermissionContext) (interface{}, error) {
+				return tt.result, nil
+			})
+		q := NewQuery(context.Background(), newMockTransport(), opts, log.NewLogger(false), true)
+		response, err := q.handlePermissionRequest(map[string]interface{}{
+			"tool_name": "Bash", "input": map[string]interface{}{},
+		})
+		if err != nil || response["behavior"] != "deny" || response["message"] != tt.want {
+			t.Errorf("%#v: response = %v, err = %v", tt.result, response, err)
+		}
+	}
+}
+
+func TestInitializeAgentKeys(t *testing.T) {
+	turns, timeout, mode := 4, 30.0, types.SubagentExecutionModeParallel
+	request := initializeRequestFor(t, types.NewClaudeAgentOptions().WithAgent("a", types.AgentDefinition{
+		Description: "d", Prompt: "p", MaxTurns: &turns, Timeout: &timeout, ExecutionMode: &mode,
+	}))
+	agents, _ := request["agents"].(map[string]interface{})
+	agent, _ := agents["a"].(map[string]interface{})
+	if agent["maxTurns"] != float64(4) {
+		t.Errorf("maxTurns = %v", agent["maxTurns"])
+	}
+	for _, key := range []string{"max_turns", "timeout", "execution_mode"} {
+		if _, sent := agent[key]; sent {
+			t.Errorf("%s should not be sent: %v", key, agent)
+		}
+	}
+}
+
+func TestGetServerInfoReturnsInitializeResult(t *testing.T) {
+	ctx := context.Background()
+	transport := newMockTransport()
+	q := NewQuery(ctx, transport, types.NewClaudeAgentOptions(), log.NewLogger(false), true)
+	if _, err := q.GetServerInfo(ctx); err == nil {
+		t.Error("no error before initialize")
+	}
+
+	q.mu.Lock()
+	q.initialized = true
+	q.initializeResult = map[string]interface{}{"output_style": "default"}
+	q.mu.Unlock()
+	info, err := q.GetServerInfo(ctx)
+	if err != nil || info["output_style"] != "default" {
+		t.Errorf("info = %v, err = %v", info, err)
+	}
+	if sent := transport.getWrittenData(); len(sent) != 0 {
+		t.Errorf("GetServerInfo sent %v", sent)
+	}
+}

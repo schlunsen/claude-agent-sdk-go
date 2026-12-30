@@ -2,7 +2,9 @@ package types
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 )
 
@@ -220,6 +222,63 @@ type Message interface {
 	isMessage()
 }
 
+// decodeLenient decodes data into v, skipping any field whose value has an
+// unexpected JSON type instead of failing. encoding/json fills in every other
+// field before it reports such a mismatch, so one field a newer CLI changed
+// does not cost the caller the whole message. Invalid JSON is still an error.
+func decodeLenient(data []byte, v interface{}) error {
+	err := json.Unmarshal(data, v)
+	var mismatch *json.UnmarshalTypeError
+	if errors.As(err, &mismatch) {
+		clearMismatched(reflect.ValueOf(v), data)
+		return nil
+	}
+	return err
+}
+
+// clearMismatched sets back to nil the pointer fields of v whose value in data
+// has the wrong type. encoding/json allocates a pointer before it notices the
+// mismatch, which would leave a zero value that looks like one the CLI sent.
+func clearMismatched(v reflect.Value, data []byte) {
+	for v.Kind() == reflect.Pointer && !v.IsNil() {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return
+	}
+	var object map[string]json.RawMessage
+	if json.Unmarshal(data, &object) != nil {
+		return
+	}
+	for i := 0; i < v.NumField(); i++ {
+		field, info := v.Field(i), v.Type().Field(i)
+		key, _, _ := strings.Cut(info.Tag.Get("json"), ",")
+		if info.Anonymous && key == "" {
+			clearMismatched(field, data)
+			continue
+		}
+		raw, ok := object[key]
+		if !ok || !field.CanSet() {
+			continue
+		}
+		if field.Kind() == reflect.Pointer && !field.IsNil() {
+			var mismatch *json.UnmarshalTypeError
+			probe := reflect.New(field.Type().Elem())
+			if errors.As(json.Unmarshal(raw, probe.Interface()), &mismatch) &&
+				(probe.Elem().Kind() != reflect.Struct || raw[0] != '{') {
+				field.SetZero()
+				continue
+			}
+		}
+		clearMismatched(field, raw)
+	}
+}
+
+// isJSONValue reports whether raw holds a value other than null.
+func isJSONValue(raw json.RawMessage) bool {
+	return len(raw) > 0 && string(raw) != "null"
+}
+
 // UserMessage represents a message from the user.
 type UserMessage struct {
 	Type            string      `json:"type"`
@@ -375,43 +434,61 @@ func (m *AssistantMessage) ShouldDisplayToUser() bool {
 
 func (m *AssistantMessage) isMessage() {}
 
-// UnmarshalJSON implements custom unmarshaling for AssistantMessage to handle content blocks.
+// UnmarshalJSON implements custom unmarshaling for AssistantMessage. The CLI
+// nests the API message under "message": content, model, usage, id and
+// stop_reason come from there, falling back to the flat form that MarshalJSON
+// writes.
 func (m *AssistantMessage) UnmarshalJSON(data []byte) error {
 	type Alias AssistantMessage
 	aux := &struct {
-		Content []json.RawMessage          `json:"content"`
-		Message map[string]json.RawMessage `json:"message"` // Handle nested message format from CLI
+		Content json.RawMessage `json:"content"`
+		Message json.RawMessage `json:"message"`
 		*Alias
 	}{
 		Alias: (*Alias)(m),
 	}
 
-	if err := json.Unmarshal(data, &aux); err != nil {
+	if err := decodeLenient(data, aux); err != nil {
 		return err
 	}
 
 	var contentBlocks []json.RawMessage
-
-	// Check if content is in nested message.content (Claude CLI format)
-	if aux.Message != nil {
-		if contentRaw, ok := aux.Message["content"]; ok {
-			var nested []json.RawMessage
-			if err := json.Unmarshal(contentRaw, &nested); err == nil {
-				contentBlocks = nested
-			}
+	if isJSONValue(aux.Message) {
+		// Unlike a field inside it, a message that is not an object is fatal.
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(aux.Message, &object); err != nil {
+			return err
 		}
-		// Also extract model from nested message if present
-		if modelRaw, ok := aux.Message["model"]; ok {
-			var model string
-			if err := json.Unmarshal(modelRaw, &model); err == nil {
-				m.Model = model
-			}
+		var nested struct {
+			Content    []json.RawMessage      `json:"content"`
+			Model      *string                `json:"model"`
+			ID         *string                `json:"id"`
+			StopReason *string                `json:"stop_reason"`
+			Usage      map[string]interface{} `json:"usage"`
+		}
+		if err := decodeLenient(aux.Message, &nested); err != nil {
+			return err
+		}
+		contentBlocks = nested.Content
+		if nested.Model != nil {
+			m.Model = *nested.Model
+		}
+		if nested.ID != nil {
+			m.MessageID = nested.ID
+		}
+		if nested.StopReason != nil {
+			m.StopReason = nested.StopReason
+		}
+		if nested.Usage != nil {
+			m.Usage = nested.Usage
 		}
 	}
 
 	// Fall back to top-level content if nested not found
-	if contentBlocks == nil && aux.Content != nil {
-		contentBlocks = aux.Content
+	if contentBlocks == nil && isJSONValue(aux.Content) {
+		if err := json.Unmarshal(aux.Content, &contentBlocks); err != nil {
+			return err
+		}
 	}
 
 	// Unmarshal content blocks
@@ -573,10 +650,14 @@ type TaskBudget struct {
 
 // TaskStartedMessage is emitted when a task starts execution.
 type TaskStartedMessage struct {
-	Type      string `json:"type"` // "task_started"
-	TaskID    string `json:"task_id"`
-	TaskType  string `json:"task_type,omitempty"` // e.g. "local_agent", "local_workflow", "local_bash"
-	SessionID string `json:"session_id,omitempty"`
+	Type        string  `json:"type"` // "system"
+	Subtype     string  `json:"subtype,omitempty"`
+	TaskID      string  `json:"task_id"`
+	TaskType    string  `json:"task_type,omitempty"` // e.g. "local_agent", "local_workflow", "local_bash"
+	Description string  `json:"description,omitempty"`
+	ToolUseID   *string `json:"tool_use_id,omitempty"` // The tool call that started the task
+	SessionID   string  `json:"session_id,omitempty"`
+	UUID        string  `json:"uuid,omitempty"`
 }
 
 // GetMessageType returns the type of the message.
@@ -593,10 +674,30 @@ func (m *TaskStartedMessage) isMessage() {}
 
 // TaskProgressMessage is emitted while a task is in progress.
 type TaskProgressMessage struct {
-	Type      string                 `json:"type"` // "task_progress"
-	TaskID    string                 `json:"task_id"`
-	SessionID string                 `json:"session_id,omitempty"`
-	Data      map[string]interface{} `json:"data,omitempty"`
+	Type         string     `json:"type"` // "system"
+	Subtype      string     `json:"subtype,omitempty"`
+	TaskID       string     `json:"task_id"`
+	Description  string     `json:"description,omitempty"`
+	Usage        *TaskUsage `json:"usage,omitempty"`
+	ToolUseID    *string    `json:"tool_use_id,omitempty"` // The tool call that started the task
+	LastToolName *string    `json:"last_tool_name,omitempty"`
+	SessionID    string     `json:"session_id,omitempty"`
+	UUID         string     `json:"uuid,omitempty"`
+	// Data is the full message as the CLI sent it.
+	Data map[string]interface{} `json:"data,omitempty"`
+}
+
+// UnmarshalJSON sets Data to the full message unless it carries a "data" object
+// of its own.
+func (m *TaskProgressMessage) UnmarshalJSON(data []byte) error {
+	type Alias TaskProgressMessage
+	if err := decodeLenient(data, (*Alias)(m)); err != nil {
+		return err
+	}
+	if m.Data == nil {
+		return json.Unmarshal(data, &m.Data)
+	}
+	return nil
 }
 
 // GetMessageType returns the type of the message.
@@ -613,13 +714,32 @@ func (m *TaskProgressMessage) isMessage() {}
 
 // TaskNotificationMessage is emitted when a task completes, fails, or is stopped.
 type TaskNotificationMessage struct {
-	Type      string                 `json:"type"` // "task_notification"
-	TaskID    string                 `json:"task_id"`
-	Status    string                 `json:"status"` // "completed", "failed", "stopped"
-	SessionID string                 `json:"session_id,omitempty"`
-	Usage     *TaskUsage             `json:"usage,omitempty"`
-	Error     *string                `json:"error,omitempty"`
-	Data      map[string]interface{} `json:"data,omitempty"`
+	Type       string     `json:"type"` // "system"
+	Subtype    string     `json:"subtype,omitempty"`
+	TaskID     string     `json:"task_id"`
+	Status     string     `json:"status"`                // "completed", "failed", "stopped"
+	OutputFile string     `json:"output_file,omitempty"` // File holding the task's full output
+	Summary    string     `json:"summary,omitempty"`
+	ToolUseID  *string    `json:"tool_use_id,omitempty"` // The tool call that started the task
+	SessionID  string     `json:"session_id,omitempty"`
+	UUID       string     `json:"uuid,omitempty"`
+	Usage      *TaskUsage `json:"usage,omitempty"`
+	Error      *string    `json:"error,omitempty"`
+	// Data is the full message as the CLI sent it.
+	Data map[string]interface{} `json:"data,omitempty"`
+}
+
+// UnmarshalJSON sets Data to the full message unless it carries a "data" object
+// of its own.
+func (m *TaskNotificationMessage) UnmarshalJSON(data []byte) error {
+	type Alias TaskNotificationMessage
+	if err := decodeLenient(data, (*Alias)(m)); err != nil {
+		return err
+	}
+	if m.Data == nil {
+		return json.Unmarshal(data, &m.Data)
+	}
+	return nil
 }
 
 // GetMessageType returns the type of the message.
@@ -681,7 +801,7 @@ func (m *TaskUpdatedMessage) IsTerminal() bool {
 func (m *TaskUpdatedMessage) UnmarshalJSON(data []byte) error {
 	type Alias TaskUpdatedMessage
 	aux := (*Alias)(m)
-	if err := json.Unmarshal(data, aux); err != nil {
+	if err := decodeLenient(data, aux); err != nil {
 		return err
 	}
 	// Terminal-ness is derived from patch.status; the CLI is assumed to set it
@@ -696,14 +816,49 @@ func (m *TaskUpdatedMessage) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// HookEventMessage is emitted when include_hook_events is enabled.
-// It provides visibility into hook lifecycle events during execution.
+// HookEventMessage reports a hook starting or responding. The CLI sends these
+// as system messages with subtype "hook_started" or "hook_response" when
+// IncludeHookEvents is set, and for SessionStart and Setup hooks regardless.
 type HookEventMessage struct {
-	Type      string                 `json:"type"` // "hook_event"
-	Event     string                 `json:"event"`
-	HookName  string                 `json:"hook_name,omitempty"`
+	Type     string `json:"type"`              // "system"
+	Subtype  string `json:"subtype,omitempty"` // "hook_started" or "hook_response"
+	Event    string `json:"event"`             // Hook event name, e.g. "PreToolUse"
+	HookName string `json:"hook_name,omitempty"`
+	// Data is the full message as the CLI sent it.
 	Data      map[string]interface{} `json:"data,omitempty"`
 	SessionID string                 `json:"session_id,omitempty"`
+	UUID      string                 `json:"uuid,omitempty"`
+}
+
+// newHookEventMessage builds a HookEventMessage from a system message with
+// subtype hook_started or hook_response.
+func newHookEventMessage(data []byte) (*HookEventMessage, error) {
+	var payload map[string]interface{}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, err
+	}
+	text := func(key string) string {
+		value, _ := payload[key].(string)
+		return value
+	}
+	msg := &HookEventMessage{
+		Type:      text("type"),
+		Subtype:   text("subtype"),
+		HookName:  text("hook_name"),
+		Data:      payload,
+		SessionID: text("session_id"),
+		UUID:      text("uuid"),
+	}
+	// "event" and "data" are the keys HookEventMessage marshals to.
+	if own, ok := payload["data"].(map[string]interface{}); ok {
+		msg.Data = own
+	}
+	for _, key := range []string{"hook_event", "event", "hook_name", "hook_event_name"} {
+		if msg.Event = text(key); msg.Event != "" {
+			break
+		}
+	}
+	return msg, nil
 }
 
 // GetMessageType returns the type of the message.
@@ -753,7 +908,7 @@ type ResultMessage struct {
 	Result            *string                `json:"result,omitempty"`
 	StopReason        *string                `json:"stop_reason,omitempty"`
 	StructuredOutput  interface{}            `json:"structured_output,omitempty"`
-	ModelUsage        map[string]interface{} `json:"model_usage,omitempty"`
+	ModelUsage        map[string]interface{} `json:"model_usage,omitempty"` // Usage per model name
 	PermissionDenials []interface{}          `json:"permission_denials,omitempty"`
 	UUID              *string                `json:"uuid,omitempty"`
 
@@ -785,6 +940,25 @@ func (e *ResultErrors) UnmarshalJSON(data []byte) error {
 		if text, ok := item.(string); ok && strings.TrimSpace(text) != "" {
 			*e = append(*e, strings.TrimSpace(text))
 		}
+	}
+	return nil
+}
+
+// UnmarshalJSON reads ModelUsage from "modelUsage", the key the CLI sends,
+// and from "model_usage", the key this type marshals to.
+func (m *ResultMessage) UnmarshalJSON(data []byte) error {
+	type Alias ResultMessage
+	aux := &struct {
+		WireModelUsage map[string]interface{} `json:"modelUsage"`
+		*Alias
+	}{
+		Alias: (*Alias)(m),
+	}
+	if err := decodeLenient(data, aux); err != nil {
+		return err
+	}
+	if aux.WireModelUsage != nil {
+		m.ModelUsage = aux.WireModelUsage
 	}
 	return nil
 }
@@ -874,19 +1048,73 @@ const (
 
 // RateLimitInfo contains rate limit state information.
 type RateLimitInfo struct {
-	Status                RateLimitStatus        `json:"status"`
-	ResetsAt              *string                `json:"resets_at,omitempty"`
-	RateLimitType         RateLimitType          `json:"rate_limit_type"`
-	Utilization           *float64               `json:"utilization,omitempty"`
-	OverageStatus         *string                `json:"overage_status,omitempty"`
-	OverageResetsAt       *string                `json:"overage_resets_at,omitempty"`
-	OverageDisabledReason *string                `json:"overage_disabled_reason,omitempty"`
-	Raw                   map[string]interface{} `json:"raw,omitempty"`
+	Status                RateLimitStatus `json:"status"`
+	ResetsAt              *int64          `json:"resets_at,omitempty"` // Unix timestamp in seconds
+	RateLimitType         RateLimitType   `json:"rate_limit_type"`
+	Utilization           *float64        `json:"utilization,omitempty"`
+	OverageStatus         *string         `json:"overage_status,omitempty"`
+	OverageResetsAt       *int64          `json:"overage_resets_at,omitempty"` // Unix timestamp in seconds
+	OverageDisabledReason *string         `json:"overage_disabled_reason,omitempty"`
+	// Raw is the object as the CLI sent it, including fields not modeled here.
+	Raw map[string]interface{} `json:"raw,omitempty"`
+}
+
+// UnmarshalJSON reads the camelCase keys the CLI sends as well as the
+// snake_case keys this type marshals to. A field of an unexpected type is left
+// unset; Raw still has it.
+func (r *RateLimitInfo) UnmarshalJSON(data []byte) error {
+	var raw map[string]interface{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw == nil {
+		return nil // JSON null
+	}
+
+	text := func(keys ...string) *string {
+		for _, key := range keys {
+			if value, ok := raw[key].(string); ok {
+				return &value
+			}
+		}
+		return nil
+	}
+	timestamp := func(keys ...string) *int64 {
+		for _, key := range keys {
+			if value, ok := raw[key].(float64); ok {
+				seconds := int64(value)
+				return &seconds
+			}
+		}
+		return nil
+	}
+
+	*r = RateLimitInfo{
+		ResetsAt:              timestamp("resetsAt", "resets_at"),
+		OverageStatus:         text("overageStatus", "overage_status"),
+		OverageResetsAt:       timestamp("overageResetsAt", "overage_resets_at"),
+		OverageDisabledReason: text("overageDisabledReason", "overage_disabled_reason"),
+		Raw:                   raw,
+	}
+	if status := text("status"); status != nil {
+		r.Status = RateLimitStatus(*status)
+	}
+	if limitType := text("rateLimitType", "rate_limit_type"); limitType != nil {
+		r.RateLimitType = RateLimitType(*limitType)
+	}
+	if utilization, ok := raw["utilization"].(float64); ok {
+		r.Utilization = &utilization
+	}
+	// Reading back a marshaled RateLimitInfo: keep the original object.
+	if original, ok := raw["raw"].(map[string]interface{}); ok {
+		r.Raw = original
+	}
+	return nil
 }
 
 // RateLimitEvent is emitted when rate limit state changes.
 type RateLimitEvent struct {
-	Type          string         `json:"type"` // "rate_limit"
+	Type          string         `json:"type"` // "rate_limit_event"
 	RateLimitInfo *RateLimitInfo `json:"rate_limit_info"`
 	UUID          *string        `json:"uuid,omitempty"`
 	SessionID     *string        `json:"session_id,omitempty"`
@@ -935,19 +1163,19 @@ func UnmarshalMessage(data []byte) (Message, error) {
 			switch typeCheck.Subtype {
 			case "task_started":
 				var msg TaskStartedMessage
-				if err := json.Unmarshal(data, &msg); err != nil {
+				if err := decodeLenient(data, &msg); err != nil {
 					return nil, NewJSONDecodeErrorWithCause("failed to unmarshal task started message", string(data), err)
 				}
 				return &msg, nil
 			case "task_progress":
 				var msg TaskProgressMessage
-				if err := json.Unmarshal(data, &msg); err != nil {
+				if err := decodeLenient(data, &msg); err != nil {
 					return nil, NewJSONDecodeErrorWithCause("failed to unmarshal task progress message", string(data), err)
 				}
 				return &msg, nil
 			case "task_notification":
 				var msg TaskNotificationMessage
-				if err := json.Unmarshal(data, &msg); err != nil {
+				if err := decodeLenient(data, &msg); err != nil {
 					return nil, NewJSONDecodeErrorWithCause("failed to unmarshal task notification message", string(data), err)
 				}
 				return &msg, nil
@@ -957,6 +1185,12 @@ func UnmarshalMessage(data []byte) (Message, error) {
 					return nil, NewJSONDecodeErrorWithCause("failed to unmarshal task updated message", string(data), err)
 				}
 				return &msg, nil
+			case "hook_started", "hook_response":
+				msg, err := newHookEventMessage(data)
+				if err != nil {
+					return nil, NewJSONDecodeErrorWithCause("failed to unmarshal hook event message", string(data), err)
+				}
+				return msg, nil
 			}
 		}
 		// system, control_request, and control_response are all SystemMessage types
@@ -977,27 +1211,30 @@ func UnmarshalMessage(data []byte) (Message, error) {
 			return nil, NewJSONDecodeErrorWithCause("failed to unmarshal stream event", string(data), err)
 		}
 		return &msg, nil
-	case "rate_limit":
+	case "rate_limit_event", "rate_limit":
 		var msg RateLimitEvent
-		if err := json.Unmarshal(data, &msg); err != nil {
+		if err := decodeLenient(data, &msg); err != nil {
 			return nil, NewJSONDecodeErrorWithCause("failed to unmarshal rate limit event", string(data), err)
+		}
+		if msg.RateLimitInfo == nil {
+			msg.RateLimitInfo = &RateLimitInfo{}
 		}
 		return &msg, nil
 	case "task_started":
 		var msg TaskStartedMessage
-		if err := json.Unmarshal(data, &msg); err != nil {
+		if err := decodeLenient(data, &msg); err != nil {
 			return nil, NewJSONDecodeErrorWithCause("failed to unmarshal task started message", string(data), err)
 		}
 		return &msg, nil
 	case "task_progress":
 		var msg TaskProgressMessage
-		if err := json.Unmarshal(data, &msg); err != nil {
+		if err := decodeLenient(data, &msg); err != nil {
 			return nil, NewJSONDecodeErrorWithCause("failed to unmarshal task progress message", string(data), err)
 		}
 		return &msg, nil
 	case "task_notification":
 		var msg TaskNotificationMessage
-		if err := json.Unmarshal(data, &msg); err != nil {
+		if err := decodeLenient(data, &msg); err != nil {
 			return nil, NewJSONDecodeErrorWithCause("failed to unmarshal task notification message", string(data), err)
 		}
 		return &msg, nil
@@ -1009,7 +1246,7 @@ func UnmarshalMessage(data []byte) (Message, error) {
 		return &msg, nil
 	case "hook_event":
 		var msg HookEventMessage
-		if err := json.Unmarshal(data, &msg); err != nil {
+		if err := decodeLenient(data, &msg); err != nil {
 			return nil, NewJSONDecodeErrorWithCause("failed to unmarshal hook event message", string(data), err)
 		}
 		return &msg, nil

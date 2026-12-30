@@ -582,7 +582,8 @@ func (c *Client) GetMcpStatus(ctx context.Context) (map[string]interface{}, erro
 	return c.query.GetMcpStatus(ctx)
 }
 
-// GetServerInfo retrieves server initialization info.
+// GetServerInfo returns what the CLI reported when the client connected, such as
+// the available commands and output styles.
 func (c *Client) GetServerInfo(ctx context.Context) (map[string]interface{}, error) {
 	if c.query == nil {
 		return nil, types.NewControlProtocolError("client not connected")
