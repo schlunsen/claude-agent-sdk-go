@@ -85,7 +85,7 @@ func TestSandboxTravelsInSettings(t *testing.T) {
 	image := "ubuntu"
 	settings := settingsFor(t, types.NewClaudeAgentOptions().WithSandbox(&types.SandboxSettings{
 		Enabled: boolPtr(true),
-		Image:   &image,
+		Image:   &image, //nolint:staticcheck // deprecated, must not be sent
 		IgnoreViolations: types.SandboxIgnoreViolations{
 			"*": {"/tmp/x"},
 		},
@@ -192,7 +192,7 @@ func TestConnectRejectsUnusableOptions(t *testing.T) {
 	for name, opts := range map[string]*types.ClaudeAgentOptions{
 		"missing settings file": types.NewClaudeAgentOptions().WithSettings("/no/such/file.json").WithSandbox(enabled),
 		"malformed settings":    types.NewClaudeAgentOptions().WithSettings(`{"a":}`).WithSandbox(enabled),
-		"docker sandbox":        types.NewClaudeAgentOptions().WithSandbox(&types.SandboxSettings{Type: "docker"}),
+		"docker sandbox":        types.NewClaudeAgentOptions().WithSandbox(&types.SandboxSettings{Type: "docker"}), //nolint:staticcheck // deprecated, must be rejected
 		"skill name":            types.NewClaudeAgentOptions().WithSkills([]string{"a),Bash(*"}),
 		"skill string":          types.NewClaudeAgentOptions().WithSkills("pdf"),
 	} {

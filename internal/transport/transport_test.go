@@ -1496,7 +1496,7 @@ func TestBuildCommandArgs_Agents(t *testing.T) {
 
 // The CLI has no subagent execution flag, so the option must not produce one.
 func TestBuildCommandArgs_SubagentExecutionIgnored(t *testing.T) {
-	opts := types.NewClaudeAgentOptions().WithSubagentExecution(types.NewSubagentExecutionConfig())
+	opts := types.NewClaudeAgentOptions().WithSubagentExecution(types.NewSubagentExecutionConfig()) //nolint:staticcheck // deprecated, must be ignored
 	args, err := argsFor(t, opts)
 	if err != nil {
 		t.Fatalf("argsErr: %v", err)
@@ -1672,14 +1672,4 @@ func TestBuildCommandArgs_SystemPromptFile(t *testing.T) {
 			t.Error("--system-prompt should NOT be present when using file-based prompt")
 		}
 	}
-}
-
-// containsSubstring checks if s contains substr
-func containsSubstring(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
 }
