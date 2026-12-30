@@ -604,7 +604,9 @@ type TaskUsage struct {
 
 // TaskBudget represents the API-side task budget in tokens.
 type TaskBudget struct {
-	MaxTokens  int     `json:"max_tokens"`
+	MaxTokens int `json:"max_tokens"`
+	// Deprecated: task budgets are in tokens only, so this is ignored. Use
+	// ClaudeAgentOptions.MaxBudgetUSD for a cost limit.
 	MaxCostUSD float64 `json:"max_cost_usd,omitempty"`
 }
 

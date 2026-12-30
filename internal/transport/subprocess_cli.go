@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +53,9 @@ type SubprocessCLITransport struct {
 	writer *JSONLineWriter
 	// inputEnded is set once EndInput closed stdin
 	inputEnded bool
+	// argsErr is the first option buildCommandArgs could not turn into a flag.
+	// Connect returns it instead of starting a CLI that lacks the option.
+	argsErr error
 
 	// Error tracking
 	mu    sync.Mutex
@@ -108,11 +113,14 @@ func (t *SubprocessCLITransport) Connect(ctx context.Context) error {
 
 	t.logger.Debug("Starting Claude CLI subprocess: %s", t.cliPath)
 
-	// Create cancellable context
-	t.ctx, t.cancel = context.WithCancel(ctx)
-
 	// Build command arguments
 	args := t.buildCommandArgs()
+	if t.argsErr != nil {
+		return t.argsErr
+	}
+
+	// Create cancellable context
+	t.ctx, t.cancel = context.WithCancel(ctx)
 
 	// Log the full command for debugging
 	t.logger.Debug("Claude CLI command: %s %v", t.cliPath, args)
@@ -448,7 +456,9 @@ func (t *SubprocessCLITransport) ReadMessages(ctx context.Context) <-chan types.
 
 // buildCommandArgs builds the command line arguments for the CLI subprocess.
 // This is extracted into a separate method to allow for testing.
+// An option that cannot be passed on is reported through t.argsErr.
 func (t *SubprocessCLITransport) buildCommandArgs() []string {
+	t.argsErr = nil
 	args := []string{
 		"--input-format=stream-json",
 		"--output-format=stream-json",
@@ -470,24 +480,30 @@ func (t *SubprocessCLITransport) buildCommandArgs() []string {
 	// Add system prompt - always pass the flag to match Python SDK behavior
 	// When nil, pass empty string to prevent unintended Claude Code defaults
 	if t.options != nil {
-		if t.options.SystemPrompt == nil {
+		switch prompt := t.options.SystemPrompt.(type) {
+		case nil:
 			// Default to empty system prompt when not specified
 			args = append(args, "--system-prompt", "")
 			t.logger.Debug("Setting empty system prompt (default)")
-		} else if promptStr, ok := t.options.SystemPrompt.(string); ok {
-			// Handle string prompt
-			args = append(args, "--system-prompt", promptStr)
-			t.logger.Debug("Setting system prompt: %s", promptStr)
-		} else if preset, ok := t.options.SystemPrompt.(types.SystemPromptPreset); ok {
-			// Handle preset case - append to default Claude Code prompt
-			if preset.Append != nil {
-				args = append(args, "--append-system-prompt", *preset.Append)
-				t.logger.Debug("Appending to system prompt preset: %s", *preset.Append)
+		case string:
+			args = append(args, "--system-prompt", prompt)
+			t.logger.Debug("Setting system prompt: %s", prompt)
+		case types.SystemPromptPreset:
+			args = append(args, t.presetPromptArgs(&prompt)...)
+		case *types.SystemPromptPreset:
+			args = append(args, t.presetPromptArgs(prompt)...)
+		case types.SystemPromptFile:
+			args = append(args, "--system-prompt-file", prompt.Path)
+			t.logger.Debug("Setting system prompt from file: %s", prompt.Path)
+		case *types.SystemPromptFile:
+			if prompt == nil {
+				args = append(args, "--system-prompt", "")
+			} else {
+				args = append(args, "--system-prompt-file", prompt.Path)
+				t.logger.Debug("Setting system prompt from file: %s", prompt.Path)
 			}
-		} else if file, ok := t.options.SystemPrompt.(types.SystemPromptFile); ok {
-			// Handle file-based system prompt
-			args = append(args, "--system-prompt-file", file.Path)
-			t.logger.Debug("Setting system prompt from file: %s", file.Path)
+		default:
+			t.failArgs(types.NewCLIConnectionError(fmt.Sprintf("unsupported SystemPrompt type %T", prompt)))
 		}
 	} else {
 		// No options provided, use empty system prompt
@@ -529,14 +545,18 @@ func (t *SubprocessCLITransport) buildCommandArgs() []string {
 	}
 
 	// Add extended thinking configuration
-	// Python SDK converts ThinkingConfig to just the token count via --max-thinking-tokens
 	if t.options != nil && t.options.Thinking != nil {
-		if t.options.Thinking.Type == "enabled" && t.options.Thinking.BudgetTokens != nil {
-			args = append(args, "--max-thinking-tokens", fmt.Sprintf("%d", *t.options.Thinking.BudgetTokens))
-			t.logger.Debug("Setting max thinking tokens: %d", *t.options.Thinking.BudgetTokens)
+		thinking := t.options.Thinking
+		if thinking.Type == "enabled" && thinking.BudgetTokens != nil {
+			args = append(args, "--max-thinking-tokens", strconv.Itoa(*thinking.BudgetTokens))
+			t.logger.Debug("Setting max thinking tokens: %d", *thinking.BudgetTokens)
 		} else {
-			// For "adaptive" or "disabled", don't pass any thinking flag - CLI handles it
-			t.logger.Debug("Thinking type is %s, CLI will handle defaults", t.options.Thinking.Type)
+			args = append(args, "--thinking", thinking.Type)
+			t.logger.Debug("Setting thinking mode: %s", thinking.Type)
+		}
+		if thinking.Type != "disabled" && thinking.Display != nil {
+			args = append(args, "--thinking-display", string(*thinking.Display))
+			t.logger.Debug("Setting thinking display: %s", *thinking.Display)
 		}
 	} else if t.options != nil && t.options.MaxThinkingTokens != nil {
 		// Deprecated fallback: use MaxThinkingTokens if Thinking is not set
@@ -557,25 +577,13 @@ func (t *SubprocessCLITransport) buildCommandArgs() []string {
 	}
 
 	// Add output format if specified (JSON schema for structured output)
-	// Python SDK extracts just the schema from output_format and passes it as --json-schema
 	if t.options != nil && t.options.OutputFormat != nil {
-		outputFormatJSON, err := json.Marshal(t.options.OutputFormat)
+		schema, err := outputSchema(t.options.OutputFormat)
 		if err != nil {
-			t.logger.Warning("Failed to marshal output format to JSON: %v", err)
+			t.failArgs(err)
 		} else {
-			args = append(args, "--json-schema", string(outputFormatJSON))
-			t.logger.Debug("Setting JSON schema: %s", string(outputFormatJSON))
-		}
-	}
-
-	// Add sandbox configuration if specified
-	if t.options != nil && t.options.Sandbox != nil {
-		sandboxJSON, err := json.Marshal(t.options.Sandbox)
-		if err != nil {
-			t.logger.Warning("Failed to marshal sandbox config to JSON: %v", err)
-		} else {
-			args = append(args, "--sandbox", string(sandboxJSON))
-			t.logger.Debug("Setting sandbox config: %s", string(sandboxJSON))
+			args = append(args, "--json-schema", schema)
+			t.logger.Debug("Setting JSON schema: %s", schema)
 		}
 	}
 
@@ -583,12 +591,28 @@ func (t *SubprocessCLITransport) buildCommandArgs() []string {
 
 	// Add budget limit if specified
 	if t.options != nil && t.options.MaxBudgetUSD != nil {
-		args = append(args, "--max-budget-usd", fmt.Sprintf("%.2f", *t.options.MaxBudgetUSD))
-		t.logger.Debug("Setting max budget: $%.2f USD", *t.options.MaxBudgetUSD)
+		budget := strconv.FormatFloat(*t.options.MaxBudgetUSD, 'f', -1, 64)
+		args = append(args, "--max-budget-usd", budget)
+		t.logger.Debug("Setting max budget: $%s USD", budget)
+	}
+
+	// Add the API-side task budget, in tokens
+	if t.options != nil && t.options.TaskBudget != nil {
+		budget := t.options.TaskBudget
+		//nolint:staticcheck // reads the deprecated field to report it
+		if budget.MaxCostUSD != 0 {
+			t.logger.Warning("Ignoring TaskBudget.MaxCostUSD: task budgets are in tokens only; use MaxBudgetUSD for a cost limit")
+		}
+		if budget.MaxTokens != 0 {
+			args = append(args, "--task-budget", strconv.Itoa(budget.MaxTokens))
+			t.logger.Debug("Setting task budget: %d tokens", budget.MaxTokens)
+		}
 	}
 
 	// Add beta feature flags if specified
 	if t.options != nil && len(t.options.Betas) > 0 {
+		// One flag per beta: the CLI does not split a value on commas, and
+		// ignores a combined one as an unknown beta.
 		for _, beta := range t.options.Betas {
 			args = append(args, "--betas", beta)
 			t.logger.Debug("Adding beta feature flag: %s", beta)
@@ -608,10 +632,20 @@ func (t *SubprocessCLITransport) buildCommandArgs() []string {
 		}
 	}
 
+	// The Skills option adds to the allowed tools and defaults the setting sources
+	var allowedTools []string
+	var settingSources []types.SettingSource
+	if t.options != nil {
+		var err error
+		if allowedTools, settingSources, err = t.applySkillsDefaults(); err != nil {
+			t.failArgs(err)
+		}
+	}
+
 	// Add allowed tools if specified (comma-separated)
-	if t.options != nil && len(t.options.AllowedTools) > 0 {
-		args = append(args, "--allowedTools", joinStrings(t.options.AllowedTools, ","))
-		t.logger.Debug("Setting allowed tools: %s", joinStrings(t.options.AllowedTools, ","))
+	if len(allowedTools) > 0 {
+		args = append(args, "--allowedTools", joinStrings(allowedTools, ","))
+		t.logger.Debug("Setting allowed tools: %s", joinStrings(allowedTools, ","))
 	}
 
 	// Add disallowed tools if specified (comma-separated)
@@ -634,10 +668,21 @@ func (t *SubprocessCLITransport) buildCommandArgs() []string {
 		}
 	}
 
-	// Add settings file path if specified
-	if t.options != nil && t.options.Settings != nil {
-		args = append(args, "--settings", *t.options.Settings)
-		t.logger.Debug("Setting settings file: %s", *t.options.Settings)
+	// Add settings, which also carry the sandbox configuration
+	if t.options != nil {
+		settings, err := t.buildSettingsValue()
+		if err != nil {
+			t.failArgs(err)
+		} else if settings != "" {
+			if strings.HasPrefix(settings, "-") {
+				// Only a file path can begin with "-"; "./" keeps the CLI
+				// from reading it as an option.
+				settings = "./" + settings
+			}
+			// The value is not logged: inline settings can hold secrets.
+			args = append(args, "--settings", settings)
+			t.logger.Debug("Setting settings (sandbox included: %t)", t.options.Sandbox != nil)
+		}
 	}
 
 	// Add MCP servers configuration
@@ -658,9 +703,10 @@ func (t *SubprocessCLITransport) buildCommandArgs() []string {
 	}
 
 	// Add setting sources if specified (enables local slash commands, CLAUDE.md, etc.)
-	if t.options != nil && len(t.options.SettingSources) > 0 {
-		sources := make([]string, len(t.options.SettingSources))
-		for i, src := range t.options.SettingSources {
+	// nil leaves the CLI default; an empty list loads no filesystem settings.
+	if settingSources != nil {
+		sources := make([]string, len(settingSources))
+		for i, src := range settingSources {
 			sources[i] = string(src)
 		}
 		args = append(args, "--setting-sources", joinStrings(sources, ","))
@@ -685,50 +731,75 @@ func (t *SubprocessCLITransport) buildCommandArgs() []string {
 		t.logger.Debug("Using strict MCP config (ignoring CLI defaults)")
 	}
 
-	// Add skills if specified
-	if t.options != nil && t.options.Skills != nil {
-		switch v := t.options.Skills.(type) {
-		case string:
-			if v == "all" {
-				args = append(args, "--skills", "all")
-				t.logger.Debug("Enabling all skills")
-			}
-		case []string:
-			if len(v) > 0 {
-				args = append(args, "--skills", joinStrings(v, ","))
-				t.logger.Debug("Setting skills: %s", joinStrings(v, ","))
-			}
-		}
-	}
-
 	// Note: Agents are sent via the initialize control protocol, not CLI flags
 
-	// Add subagent execution configuration if specified
-	if t.options != nil && t.options.SubagentExecution != nil {
-		subagentJSON := make(map[string]interface{})
+	if t.options != nil && t.options.SubagentExecution != nil { //nolint:staticcheck // reports the deprecated option
+		t.logger.Warning("Ignoring SubagentExecution: Claude Code has no such setting")
+	}
 
-		if t.options.SubagentExecution.MultiInvocation != "" {
-			subagentJSON["multi_invocation"] = string(t.options.SubagentExecution.MultiInvocation)
-		}
-		if t.options.SubagentExecution.MaxConcurrent > 0 {
-			subagentJSON["max_concurrent"] = t.options.SubagentExecution.MaxConcurrent
-		}
-		if t.options.SubagentExecution.ErrorHandling != "" {
-			subagentJSON["error_handling"] = string(t.options.SubagentExecution.ErrorHandling)
-		}
-
-		if len(subagentJSON) > 0 {
-			subagentJSONBytes, err := json.Marshal(subagentJSON)
-			if err != nil {
-				t.logger.Warning("Failed to marshal subagent execution config to JSON: %v", err)
-			} else {
-				args = append(args, "--subagent-execution", string(subagentJSONBytes))
-				t.logger.Debug("Subagent execution configuration: %s", string(subagentJSONBytes))
+	// Add extra args for flags the SDK has no option for
+	if t.options != nil {
+		flags := make([]string, 0, len(t.options.ExtraArgs))
+		for flag := range t.options.ExtraArgs {
+			if flag == settingsExtraArg && t.options.Sandbox != nil {
+				continue // buildSettingsValue handled it
 			}
+			flags = append(flags, flag)
+		}
+		sort.Strings(flags)
+		for _, flag := range flags {
+			value := t.options.ExtraArgs[flag]
+			switch {
+			case value == nil:
+				args = append(args, "--"+flag)
+			case strings.HasPrefix(*value, "-"):
+				// Attached, so the CLI cannot read the value as an option
+				args = append(args, "--"+flag+"="+*value)
+			default:
+				args = append(args, "--"+flag, *value)
+			}
+			t.logger.Debug("Adding extra argument: --%s", flag)
 		}
 	}
 
 	return args
+}
+
+// failArgs records the first option that could not be turned into a flag.
+func (t *SubprocessCLITransport) failArgs(err error) {
+	if t.argsErr == nil {
+		t.argsErr = err
+	}
+}
+
+// presetPromptArgs returns the flags for a preset system prompt. The CLI uses
+// its own prompt when no system prompt flag is given, so only Append needs one.
+func (t *SubprocessCLITransport) presetPromptArgs(preset *types.SystemPromptPreset) []string {
+	if preset == nil {
+		return []string{"--system-prompt", ""}
+	}
+	if preset.Append == nil {
+		return nil
+	}
+	t.logger.Debug("Appending to system prompt preset: %s", *preset.Append)
+	return []string{"--append-system-prompt", *preset.Append}
+}
+
+// outputSchema returns the JSON schema of an OutputFormat, which is either
+// {"type": "json_schema", "schema": {...}} or the schema itself.
+func outputSchema(format map[string]interface{}) (string, error) {
+	var schema interface{} = format
+	if format["type"] == "json_schema" {
+		schema = format["schema"]
+		if schema == nil {
+			return "", types.NewCLIConnectionError(`OutputFormat has type "json_schema" but no "schema"`)
+		}
+	}
+	data, err := json.Marshal(schema)
+	if err != nil {
+		return "", types.NewCLIConnectionErrorWithCause("failed to encode the OutputFormat schema", err)
+	}
+	return string(data), nil
 }
 
 // joinStrings joins strings with a separator (avoiding strings import)
