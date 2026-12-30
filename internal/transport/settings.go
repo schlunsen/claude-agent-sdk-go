@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/schlunsen/claude-agent-sdk-go/types"
@@ -46,10 +47,8 @@ var sandboxReplacedWhole = map[string]bool{
 // Settings that cannot be loaded are an error: starting without them would
 // drop the caller's permission rules and hooks.
 //
-// Not ported from the Python SDK yet: protecting the settings file itself (a
-// sandbox denyWrite entry and an Edit ask rule for it), and the rules for a
-// sandbox option with filesystem or credentials keys, which SandboxSettings
-// does not have.
+// Not ported from the Python SDK yet: the rules for a sandbox option with
+// filesystem or credentials keys, which SandboxSettings does not have.
 func (t *SubprocessCLITransport) buildSettingsValue() (string, error) {
 	settings := ""
 	if t.options.Settings != nil {
@@ -69,12 +68,15 @@ func (t *SubprocessCLITransport) buildSettingsValue() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	merged, err := loadSettings(settings, t.cwd)
+	merged, file, err := loadSettings(settings, t.cwd)
 	if err != nil {
 		return "", err
 	}
 	base, _ := merged["sandbox"].(map[string]interface{})
 	merged["sandbox"] = mergeSandboxSettings(base, option)
+	if file != "" {
+		t.protectSettingsFile(merged, file)
+	}
 
 	data, err := json.Marshal(merged)
 	if err != nil {
@@ -106,19 +108,79 @@ func (t *SubprocessCLITransport) sandboxOption(sandbox *types.SandboxSettings) (
 	return option, nil
 }
 
+// protectSettingsFile keeps sandboxed commands from writing the settings file
+// and requires approval to edit it. The CLI does this itself only when it is
+// given the file's path, and here it gets the contents.
+func (t *SubprocessCLITransport) protectSettingsFile(settings map[string]interface{}, file string) {
+	appendSetting(settings, file, "sandbox", "filesystem", "denyWrite")
+	// An ask rule would also apply in bypassPermissions mode, where the CLI
+	// does not require approval.
+	if !t.startsInBypassMode(settings) {
+		appendSetting(settings, "Edit("+rulePath(file)+")", "permissions", "ask")
+	}
+}
+
+// startsInBypassMode reports whether the options or the settings start the
+// session in bypassPermissions mode.
+func (t *SubprocessCLITransport) startsInBypassMode(settings map[string]interface{}) bool {
+	if t.options.AllowDangerouslySkipPermissions && t.options.DangerouslySkipPermissions {
+		return true
+	}
+	if _, ok := t.options.ExtraArgs["dangerously-skip-permissions"]; ok {
+		return true
+	}
+	mode := ""
+	if extra := t.options.ExtraArgs["permission-mode"]; extra != nil {
+		mode = *extra
+	}
+	if mode == "" && t.options.PermissionMode != nil {
+		mode = string(*t.options.PermissionMode)
+	}
+	if mode == "" {
+		permissions, _ := settings["permissions"].(map[string]interface{})
+		mode, _ = permissions["defaultMode"].(string)
+	}
+	return mode == string(types.PermissionModeBypassPermissions)
+}
+
+// appendSetting adds entry to the list at a path of keys, creating what is
+// missing or null. It adds nothing if a value on the path has another type,
+// which the CLI reports itself.
+func appendSetting(settings map[string]interface{}, entry string, path ...string) {
+	node := settings
+	last := len(path) - 1
+	for _, key := range path[:last] {
+		if node[key] == nil {
+			node[key] = map[string]interface{}{}
+		}
+		child, ok := node[key].(map[string]interface{})
+		if !ok {
+			return
+		}
+		node = child
+	}
+	if node[path[last]] == nil {
+		node[path[last]] = []interface{}{}
+	}
+	if list, ok := node[path[last]].([]interface{}); ok {
+		node[path[last]] = append(list, entry)
+	}
+}
+
 // loadSettings parses settings given as inline JSON or as a file path relative
-// to cwd. Empty settings give an empty object.
-func loadSettings(settings, cwd string) (map[string]interface{}, error) {
+// to cwd. Empty settings give an empty object. For a file it also returns the
+// absolute path, with symlinks resolved.
+func loadSettings(settings, cwd string) (map[string]interface{}, string, error) {
 	settings = strings.TrimSpace(settings)
 	if settings == "" {
-		return map[string]interface{}{}, nil
+		return map[string]interface{}{}, "", nil
 	}
 	if strings.HasPrefix(settings, "{") && strings.HasSuffix(settings, "}") {
 		parsed, err := decodeObject([]byte(settings))
 		if err != nil {
-			return nil, types.NewCLIConnectionErrorWithCause("failed to load settings", err)
+			return nil, "", types.NewCLIConnectionErrorWithCause("failed to load settings", err)
 		}
-		return parsed, nil
+		return parsed, "", nil
 	}
 
 	path := settings
@@ -133,11 +195,11 @@ func loadSettings(settings, cwd string) (map[string]interface{}, error) {
 			// out the text the error quotes as a file name.
 			err = pathErr.Err
 		}
-		return nil, types.NewCLIConnectionErrorWithCause("failed to load settings", err)
+		return nil, "", types.NewCLIConnectionErrorWithCause("failed to load settings", err)
 	}
 	parsed, err := decodeObject(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))
 	if err != nil {
-		return nil, types.NewCLIConnectionErrorWithCause(fmt.Sprintf("failed to load settings from %s", path), err)
+		return nil, "", types.NewCLIConnectionErrorWithCause(fmt.Sprintf("failed to load settings from %s", path), err)
 	}
 
 	resolved, err := filepath.Abs(path)
@@ -145,10 +207,10 @@ func loadSettings(settings, cwd string) (map[string]interface{}, error) {
 		resolved, err = filepath.EvalSymlinks(resolved)
 	}
 	if err != nil {
-		return nil, types.NewCLIConnectionErrorWithCause("failed to resolve the settings file path", err)
+		return nil, "", types.NewCLIConnectionErrorWithCause("failed to resolve the settings file path", err)
 	}
 	makePathsAbsolute(parsed, filepath.Dir(resolved))
-	return parsed, nil
+	return parsed, resolved, nil
 }
 
 // decodeObject parses a JSON object, keeping numbers as written.
@@ -237,7 +299,10 @@ func combineLists(base, option []interface{}) []interface{} {
 }
 
 var (
-	homeRelativePath = regexp.MustCompile(`^(~($|[\\/])|%\w+%)`)
+	homeRelativePath = regexp.MustCompile(`^~($|/)`)
+	// windowsHomeRelativePath also matches variables such as %APPDATA%, which
+	// the CLI expands on Windows only.
+	windowsHomeRelativePath = regexp.MustCompile(`^(~($|[\\/])|%\w+%)`)
 	// folderRule matches a Read or Edit rule whose path starts from the
 	// settings file's folder: "/a", but not the absolute "//a".
 	folderRule       = regexp.MustCompile(`^(Read|Edit)\(/([^/]|$)`)
@@ -250,9 +315,13 @@ var (
 // folder. The CLI resolves those in inline settings from a temporary folder, so
 // a deny rule from the file would otherwise stop matching.
 func makePathsAbsolute(settings map[string]interface{}, folder string) {
+	expanded := homeRelativePath
+	if runtime.GOOS == "windows" {
+		expanded = windowsHomeRelativePath
+	}
 	absolutePath := func(path string) string {
 		trimmed := strings.TrimSpace(path)
-		if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || homeRelativePath.MatchString(trimmed) {
+		if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || expanded.MatchString(trimmed) {
 			return path
 		}
 		return folder + string(filepath.Separator) + trimmed

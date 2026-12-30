@@ -128,8 +128,44 @@ func TestSandboxMergesOverSettingsFile(t *testing.T) {
 		WithCWD(dir).
 		WithSettings("s.json").
 		WithSandbox(&types.SandboxSettings{Enabled: boolPtr(true)}))
-	assertJSON(t, settings, `{"permissions":{"deny":["Read(/`+dir+`/secret)","Read(//etc/x)","Bash(rm)"]},
-		"sandbox":{"enabled":true,"filesystem":{"denyRead":["`+dir+`/keys","/abs","~/h"]}}}`)
+	// The CLI protects a settings file only when it gets the path, so the SDK
+	// adds the denyWrite entry and the ask rule itself.
+	assertJSON(t, settings, `{"permissions":{"deny":["Read(/`+dir+`/secret)","Read(//etc/x)","Bash(rm)"],
+			"ask":["Edit(/`+dir+`/s.json)"]},
+		"sandbox":{"enabled":true,"filesystem":{"denyRead":["`+dir+`/keys","/abs","~/h"],"denyWrite":["`+dir+`/s.json"]}}}`)
+}
+
+// An ask rule would prompt even in bypassPermissions mode, so that mode only
+// gets the sandbox entry.
+func TestSettingsFileProtectionInBypassMode(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "s.json")
+	bypass := string(types.PermissionModeBypassPermissions)
+	for name, tc := range map[string]struct {
+		content string
+		opts    *types.ClaudeAgentOptions
+	}{
+		"option":        {`{}`, types.NewClaudeAgentOptions().WithPermissionMode(types.PermissionModeBypassPermissions)},
+		"skip flag":     {`{}`, types.NewClaudeAgentOptions().WithAllowDangerouslySkipPermissions(true).WithDangerouslySkipPermissions(true)},
+		"extra arg":     {`{}`, types.NewClaudeAgentOptions().WithExtraArg("permission-mode", &bypass)},
+		"settings file": {`{"permissions":{"defaultMode":"bypassPermissions"}}`, types.NewClaudeAgentOptions()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(file, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			settings := settingsFor(t, tc.opts.WithSettings(file).
+				WithSandbox(&types.SandboxSettings{Enabled: boolPtr(true)}))
+			permissions, _ := settings["permissions"].(map[string]interface{})
+			if ask, ok := permissions["ask"]; ok {
+				t.Errorf("ask = %v, want none", ask)
+			}
+			sandbox, _ := settings["sandbox"].(map[string]interface{})
+			filesystem, _ := sandbox["filesystem"].(map[string]interface{})
+			if deny, _ := filesystem["denyWrite"].([]interface{}); len(deny) != 1 {
+				t.Errorf("denyWrite = %v, want the settings file", filesystem["denyWrite"])
+			}
+		})
+	}
 }
 
 func TestSandboxUsesExtraArgSettings(t *testing.T) {
