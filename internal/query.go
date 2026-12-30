@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
+	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/schlunsen/claude-agent-sdk-go/internal/log"
 	"github.com/schlunsen/claude-agent-sdk-go/internal/transport"
@@ -120,6 +123,22 @@ func StampUserMessage(msg map[string]interface{}, verbatim bool) map[string]inte
 	return msg
 }
 
+// initializeTimeoutEnv lengthens the initialize handshake timeout, in
+// milliseconds, as in the Python SDK.
+const initializeTimeoutEnv = "CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"
+
+// minInitializeTimeout is both the default and the shortest handshake timeout.
+const minInitializeTimeout = 60 * time.Second
+
+// initializeTimeout returns how long to wait for the initialize reply.
+func initializeTimeout() time.Duration {
+	ms, err := strconv.ParseInt(os.Getenv(initializeTimeoutEnv), 10, 32)
+	if err != nil {
+		return minInitializeTimeout
+	}
+	return max(time.Duration(ms)*time.Millisecond, minInitializeTimeout)
+}
+
 // Initialize sends initialization control request if in streaming mode.
 func (q *Query) Initialize(ctx context.Context) (map[string]interface{}, error) {
 	if !q.isStreamingMode {
@@ -223,8 +242,17 @@ func (q *Query) Initialize(ctx context.Context) (map[string]interface{}, error) 
 		request["agents"] = agentsMap
 	}
 
-	result, err := q.sendControlRequest(ctx, request)
+	// Bound the handshake: MCP servers may take time to start, but a CLI that
+	// never answers must not hang a caller whose context has no deadline.
+	timeout := initializeTimeout()
+	initCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	result, err := q.sendControlRequest(initCtx, request)
 	if err != nil {
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("the CLI did not answer the initialize request within %s: %w", timeout, err)
+		}
 		if errors.Is(ctx.Err(), context.Canceled) {
 			// Cancelled by the caller while connecting; Client.Connect reports it.
 			q.logger.Debug("Control protocol initialization cancelled")
@@ -710,6 +738,21 @@ func (q *Query) sendControlRequest(ctx context.Context, request map[string]inter
 			return nil, result.err
 		}
 		return result.response, nil
+	case <-q.readLoopDone:
+		// The CLI is gone, so no reply can come. One may have been delivered
+		// just before the loop ended.
+		select {
+		case result := <-responseChan:
+			return result.response, result.err
+		default:
+		}
+		q.mu.Lock()
+		delete(q.requestMap, requestID)
+		q.mu.Unlock()
+		if err := q.transport.GetError(); err != nil {
+			return nil, err
+		}
+		return nil, types.NewCLIConnectionError("the CLI stopped before answering the control request")
 	case <-ctx.Done():
 		q.mu.Lock()
 		delete(q.requestMap, requestID)
