@@ -12,8 +12,18 @@ All notable changes to the Claude Agent SDK for Go are documented in this file.
   `Connect` used to wait until its context ended, and `Query` closed its channel without an
   error. The handshake is also bounded to 60 seconds (`CLAUDE_CODE_STREAM_CLOSE_TIMEOUT`, in
   milliseconds, raises it).
+- CLI failures after startup are reported instead of ending the stream silently, with the exit
+  code and the end of stderr.
 - `NewClient` no longer modifies the options passed to it, so options with `CanUseTool` can be
   reused.
+
+### Added
+- `types.ErrorMessage`: the last message on a `Query` channel when the CLI failed.
+- `Client.Err()`: why the CLI failed, for a `ReceiveResponse` channel that closed without a
+  `ResultMessage`.
+- `types.ResultError` and `types.IsResultError`: the CLI exited after an error result, such as
+  `error_max_turns` or an API failure. It carries the `ResultMessage` and wraps `ProcessError`.
+- `ResultMessage.Errors`, `TerminalReason` and `APIErrorStatus`; `ProcessError.Stderr`.
 
 ## [0.13.0] - 2026-10-09
 

@@ -75,6 +75,7 @@ type Client struct {
 
 	mu        sync.Mutex
 	connected bool
+	err       error // why the CLI failed, kept after Close
 	ctx       context.Context
 	cancel    context.CancelFunc
 }
@@ -387,7 +388,7 @@ func (c *Client) QueryWithContent(ctx context.Context, content interface{}) erro
 //
 // The channel is closed when:
 //   - A ResultMessage is received
-//   - An error occurs
+//   - The CLI exits; Err says why if it failed
 //   - The context is cancelled
 //
 // Example:
@@ -445,6 +446,18 @@ func (c *Client) ReceiveResponse(ctx context.Context) <-chan types.Message {
 	return outputChan
 }
 
+// Err returns why the CLI failed, or nil if it is still running, ended cleanly
+// or was closed by the caller. Check it when the ReceiveResponse channel closes
+// without a ResultMessage. After an error result it is a *types.ResultError.
+func (c *Client) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.query != nil {
+		return c.query.Err()
+	}
+	return c.err
+}
+
 // Close gracefully terminates the Claude session and cleans up resources.
 //
 // This should be called when you're done with the client, typically using defer:
@@ -476,6 +489,7 @@ func (c *Client) Close(ctx context.Context) error {
 			c.logger.Warning("Error stopping query handler: %v", err)
 			errs = append(errs, err)
 		}
+		c.err = c.query.Err()
 		c.query = nil
 	}
 

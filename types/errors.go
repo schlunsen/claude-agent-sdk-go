@@ -3,6 +3,7 @@ package types
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ClaudeSDKError is the base error type for all SDK errors.
@@ -116,6 +117,8 @@ type ProcessError struct {
 	Message  string
 	ExitCode int
 	Cause    error
+	// Stderr is the end of what the CLI wrote to stderr, if known.
+	Stderr string
 }
 
 // Error returns the error message, implementing the error interface.
@@ -154,6 +157,52 @@ func NewProcessErrorWithCode(message string, exitCode int) *ProcessError {
 // NewProcessErrorWithCause creates a new ProcessError with the given message and cause.
 func NewProcessErrorWithCause(message string, cause error) *ProcessError {
 	return &ProcessError{Message: message, Cause: cause}
+}
+
+// ResultError reports that the CLI exited after an error result, such as
+// "error_max_turns" or a failed API call. Result says why the run failed. It
+// wraps the ProcessError for the exit, so IsProcessError is true for it too.
+type ResultError struct {
+	Result *ResultMessage
+	Cause  error
+}
+
+// Error returns the most informative text the result carries.
+func (e *ResultError) Error() string {
+	return "Claude Code returned an error result: " + e.reason()
+}
+
+// reason prefers the listed errors, then the result text: a run that ends on
+// an API failure has subtype "success" and the failure in the text.
+func (e *ResultError) reason() string {
+	r := e.Result
+	if r == nil {
+		return "unknown error"
+	}
+	if len(r.Errors) > 0 {
+		return strings.Join(r.Errors, "; ")
+	}
+	if r.Result != nil && strings.TrimSpace(*r.Result) != "" {
+		return strings.TrimSpace(*r.Result)
+	}
+	if r.Subtype != "" && r.Subtype != "success" {
+		return r.Subtype
+	}
+	if r.APIErrorStatus != nil {
+		return fmt.Sprintf("API error (HTTP %d)", *r.APIErrorStatus)
+	}
+	return "unknown error"
+}
+
+// Unwrap returns the error for the CLI's exit.
+func (e *ResultError) Unwrap() error {
+	return e.Cause
+}
+
+// IsResultError checks if an error is or wraps a ResultError.
+func IsResultError(err error) bool {
+	var e *ResultError
+	return errors.As(err, &e)
 }
 
 // JSONDecodeError indicates a failure to parse JSON data from the CLI.

@@ -34,7 +34,8 @@ import (
 //
 // Error handling:
 //   - Connection and initialization errors are returned immediately
-//   - Parse errors during message reading are sent to options.OnError callback if provided
+//   - If the CLI fails later, the last message is a *types.ErrorMessage with
+//     the error. After an error result it holds a *types.ResultError
 //   - Context cancellation is respected throughout
 //
 // Example usage:
@@ -59,6 +60,8 @@ import (
 //	        }
 //	    case *types.ResultMessage:
 //	        fmt.Printf("Cost: $%.4f\n", *m.TotalCostUSD)
+//	    case *types.ErrorMessage:
+//	        log.Fatal(m.Err)
 //	    }
 //	}
 //
@@ -212,6 +215,12 @@ func Query(ctx context.Context, prompt string, options *types.ClaudeAgentOptions
 			case msg, ok := <-messagesChan:
 				if !ok {
 					// The CLI exited: the run is over
+					if err := queryHandler.Err(); err != nil {
+						select {
+						case outputChan <- &types.ErrorMessage{Type: "error", Err: err}:
+						case <-ctx.Done():
+						}
+					}
 					return
 				}
 

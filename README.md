@@ -465,6 +465,24 @@ if err != nil {
 }
 ```
 
+`Query` returns errors from starting the CLI. If the CLI fails later, the last message on the
+channel is a `*types.ErrorMessage`:
+
+```go
+for msg := range messages {
+	if failed, ok := msg.(*types.ErrorMessage); ok {
+		var result *types.ResultError
+		if errors.As(failed.Err, &result) {
+			fmt.Println("Run ended with:", result.Result.Subtype) // e.g. error_max_turns
+		}
+		return failed.Err
+	}
+}
+```
+
+With `Client`, check `client.Err()` when the `ReceiveResponse` channel closes without a
+`ResultMessage`.
+
 ## Comparison with Python SDK
 
 | Feature | Python | Go |
