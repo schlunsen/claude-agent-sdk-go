@@ -328,12 +328,9 @@ func TestNewHookSpecificOutputTypes(t *testing.T) {
 	})
 
 	t.Run("PermissionRequestHookSpecificOutput", func(t *testing.T) {
-		decision := "allow"
-		reason := "Trusted tool"
 		output := &PermissionRequestHookSpecificOutput{
-			HookEventName:            "PermissionRequest",
-			PermissionDecision:       &decision,
-			PermissionDecisionReason: &reason,
+			HookEventName: "PermissionRequest",
+			Decision:      map[string]interface{}{"behavior": "allow"},
 		}
 		if output.GetHookEventName() != "PermissionRequest" {
 			t.Errorf("expected PermissionRequest, got %s", output.GetHookEventName())

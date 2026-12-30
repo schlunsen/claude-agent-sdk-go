@@ -267,9 +267,10 @@ func (h *SubagentStartHookSpecificOutput) GetHookEventName() string {
 
 // PermissionRequestHookSpecificOutput represents hook-specific output for PermissionRequest events.
 type PermissionRequestHookSpecificOutput struct {
-	HookEventName            string  `json:"hookEventName"`                // "PermissionRequest"
-	PermissionDecision       *string `json:"permissionDecision,omitempty"` // "allow", "deny", "ask"
-	PermissionDecisionReason *string `json:"permissionDecisionReason,omitempty"`
+	HookEventName string `json:"hookEventName"` // "PermissionRequest"
+	// Decision answers the request, e.g. {"behavior": "allow"} or
+	// {"behavior": "deny", "message": "..."}.
+	Decision map[string]interface{} `json:"decision"`
 }
 
 // GetHookEventName returns the hook event name.
