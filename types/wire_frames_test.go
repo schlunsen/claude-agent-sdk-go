@@ -87,7 +87,7 @@ func TestAssistantMalformedOptionalField(t *testing.T) {
 	if len(m.Content) != 1 || m.Model != "m" {
 		t.Errorf("content or model lost: %+v", m)
 	}
-	if m.MessageID != nil || m.StopReason != nil || m.Usage != nil {
+	if m.MessageID != nil || m.StopReason != nil || m.Usage != nil || m.UUID != nil {
 		t.Errorf("malformed fields should stay unset: %+v", m)
 	}
 }
