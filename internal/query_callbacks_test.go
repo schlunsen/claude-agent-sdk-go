@@ -18,7 +18,7 @@ func runHook(t *testing.T, request map[string]interface{}, output interface{}) (
 		gotID = id
 		return output, nil
 	})
-	response, err := q.handleHookCallback(context.Background(), request)
+	response, err := q.handleHookCallback(q.ctx, request)
 	return response, gotID, err
 }
 
@@ -86,7 +86,7 @@ func TestPermissionDenyMessage(t *testing.T) {
 				return tt.result, nil
 			})
 		q := NewQuery(context.Background(), newMockTransport(), opts, log.NewLogger(false), true)
-		response, err := q.handlePermissionRequest(context.Background(), map[string]interface{}{
+		response, err := q.handlePermissionRequest(q.ctx, map[string]interface{}{
 			"tool_name": "Bash", "input": map[string]interface{}{},
 		})
 		if err != nil || response["behavior"] != "deny" || response["message"] != tt.want {
@@ -190,7 +190,7 @@ func TestUpdatedPermissionsDefaultToSession(t *testing.T) {
 			return types.PermissionResultAllow{UpdatedPermissions: updates}, nil
 		})
 	q := NewQuery(context.Background(), newMockTransport(), opts, log.NewLogger(false), true)
-	response, err := q.handlePermissionRequest(context.Background(), map[string]interface{}{
+	response, err := q.handlePermissionRequest(q.ctx, map[string]interface{}{
 		"tool_name": "Bash", "input": map[string]interface{}{},
 	})
 	if err != nil {

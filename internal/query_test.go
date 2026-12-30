@@ -423,7 +423,7 @@ func TestHandlePermissionRequest(t *testing.T) {
 			logger := log.NewLogger(false) // Non-verbose for tests
 			query := NewQuery(ctx, transport, opts, logger, true)
 
-			result, err := query.handlePermissionRequest(context.Background(), tt.requestData)
+			result, err := query.handlePermissionRequest(query.ctx, tt.requestData)
 			if tt.expectedError && err == nil {
 				t.Error("expected error but got none")
 			}
@@ -487,7 +487,7 @@ func TestHandleHookCallback(t *testing.T) {
 		},
 	}
 
-	result, err := query.handleHookCallback(context.Background(), requestData)
+	result, err := query.handleHookCallback(query.ctx, requestData)
 	if err != nil {
 		t.Fatalf("handleHookCallback failed: %v", err)
 	}
@@ -529,7 +529,7 @@ func TestHandleMCPMessage(t *testing.T) {
 		},
 	}
 
-	result, err := query.handleMCPMessage(context.Background(), requestData)
+	result, err := query.handleMCPMessage(query.ctx, requestData)
 	if err != nil {
 		t.Fatalf("handleMCPMessage failed: %v", err)
 	}
@@ -545,7 +545,7 @@ func TestHandleMCPMessage(t *testing.T) {
 
 	// Test server not found
 	requestData["server_name"] = "nonexistent"
-	result, err = query.handleMCPMessage(context.Background(), requestData)
+	result, err = query.handleMCPMessage(query.ctx, requestData)
 	if err != nil {
 		t.Fatalf("handleMCPMessage failed: %v", err)
 	}
@@ -905,7 +905,7 @@ func TestCallbackTimeouts(t *testing.T) {
 	query.ctx = timeoutCtx
 
 	// This should timeout
-	_, err := query.handlePermissionRequest(context.Background(), requestData)
+	_, err := query.handlePermissionRequest(query.ctx, requestData)
 	if err == nil {
 		t.Error("expected timeout error")
 	}
