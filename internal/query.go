@@ -48,6 +48,10 @@ type Query struct {
 	// initialize; nil leaves the CLI default.
 	excludeDynamicSections *bool
 
+	// skills is the explicit skill list sent via initialize; nil when Skills
+	// is unset or "all", which need no filter.
+	skills []string
+
 	// Message handling
 	messagesChan     chan types.Message
 	messagesOnce     sync.Once // closes messagesChan exactly once
@@ -98,6 +102,9 @@ func NewQuery(ctx context.Context, transport transport.Transport, opts *types.Cl
 		q.hooks = opts.Hooks
 		q.agents = opts.Agents
 		q.excludeDynamicSections = presetExcludeDynamicSections(opts.SystemPrompt)
+		if skills, ok := opts.Skills.([]string); ok {
+			q.skills = append([]string{}, skills...) // non-nil: an empty list hides every skill
+		}
 		optionsEnv = opts.Env
 	}
 	q.run = newRunTracker(q.canUseTool != nil || len(q.hooks) > 0, RunEndCeiling(optionsEnv))
@@ -203,6 +210,9 @@ func (q *Query) Initialize(ctx context.Context) (map[string]interface{}, error) 
 	}
 	if q.excludeDynamicSections != nil {
 		request["excludeDynamicSections"] = *q.excludeDynamicSections
+	}
+	if q.skills != nil {
+		request["skills"] = q.skills
 	}
 
 	// Send agents via control protocol (matching Python/TypeScript SDK behavior)

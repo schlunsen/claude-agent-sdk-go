@@ -126,3 +126,30 @@ func TestStampUserMessage(t *testing.T) {
 		t.Error("client_composed should be forced to true when verbatim is on")
 	}
 }
+
+// An explicit skill list is a filter for the CLI, even when empty; "all" and
+// unset need none.
+func TestInitializeSendsSkills(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		skills interface{}
+		want   string // JSON of the field; "" when absent
+	}{
+		{"unset", nil, ""},
+		{"all", "all", ""},
+		{"list", []string{"pdf", "plugin:docx"}, `["pdf","plugin:docx"]`},
+		{"empty list", []string{}, `[]`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			request := initializeRequestFor(t, types.NewClaudeAgentOptions().WithSkills(tt.skills))
+			got := ""
+			if skills, ok := request["skills"]; ok {
+				data, _ := json.Marshal(skills)
+				got = string(data)
+			}
+			if got != tt.want {
+				t.Errorf("skills = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
