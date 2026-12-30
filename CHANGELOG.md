@@ -4,6 +4,19 @@ All notable changes to the Claude Agent SDK for Go are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Breaking:** rate limit events arrive as `*RateLimitEvent`; they used to be an untyped
+  `*SystemMessage`. `RateLimitInfo.ResetsAt` and `OverageResetsAt` are now `*int64` Unix seconds.
+- Hook events (`hook_started`, `hook_response`) arrive as `*HookEventMessage`, not
+  `*SystemMessage`. The CLI sends them for `SessionStart` and `Setup` hooks even without
+  `IncludeHookEvents`, so code that skips system messages now sees them.
+- **Breaking:** `PermissionRequestHookSpecificOutput` has `Decision`, the field the CLI reads,
+  in place of `PermissionDecision` and `PermissionDecisionReason`.
+
+### Deprecated
+- `AgentDefinition.ExecutionMode` and `Timeout`: Claude Code has no such settings, and they are
+  no longer sent.
+
 ### Fixed
 - **Hooks, `CanUseTool` and `Agents` now work with `Query`.** They were silently ignored,
   because `Query` never sent the `initialize` request. **Behavior change:** hooks and
@@ -16,6 +29,15 @@ All notable changes to the Claude Agent SDK for Go are documented in this file.
   code and the end of stderr.
 - `NewClient` no longer modifies the options passed to it, so options with `CanUseTool` can be
   reused.
+- `ResultMessage.ModelUsage` and `AssistantMessage.Usage`, `MessageID` and `StopReason` are filled
+  in; they were always empty.
+- Hook callbacks receive `toolUseID`, which was always nil, and may return `SyncHookJSONOutput` or
+  `AsyncHookJSONOutput` as well as a map.
+- `AgentDefinition.MaxTurns` reaches the CLI.
+- `Client.GetServerInfo` works; it used a request the CLI does not support.
+- A permission denial without a message gets a default one, since the API rejects empty content.
+- A field of an unexpected type no longer loses a whole assistant, result, task or rate limit
+  message.
 
 ### Added
 - `types.ErrorMessage`: the last message on a `Query` channel when the CLI failed.
@@ -24,6 +46,8 @@ All notable changes to the Claude Agent SDK for Go are documented in this file.
 - `types.ResultError` and `types.IsResultError`: the CLI exited after an error result, such as
   `error_max_turns` or an API failure. It carries the `ResultMessage` and wraps `ProcessError`.
 - `ResultMessage.Errors`, `TerminalReason` and `APIErrorStatus`; `ProcessError.Stderr`.
+- Task messages carry `Description`, `ToolUseID`, `UUID`, `Usage`, `LastToolName`, `Summary` and
+  `OutputFile`, where the CLI sends them.
 
 ## [0.13.0] - 2026-10-09
 
